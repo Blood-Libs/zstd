@@ -1,0 +1,448 @@
+/// Regression tests for `v0.2.0` fast-paths:
+/// - LZ77 match copies across overlap offsets (1, 2, 3, 4, 7, 8, 15, 16, 17, 32, 64, 512, 4096)
+///   and short/medium/long match lengths (`SpareWriter.copy_within` RLE, doubling, SIMD 16/32B, large).
+/// - Huff0 4-stream + 1-stream packed 2048-entry LUT decoder & encoder across boundary lengths,
+///   direct 4-bit weights, FSE-compressed interleaved weights (>128 and <=128 symbols), Treeless reuse,
+///   and corrupt stream rejection.
+/// - FSE RLE, Predefined, Custom (`FSECompressed`), and Repeat modes, static `PREDEF_*` table parity,
+///   and wide-extra-bit sequences (`total_bits > 56`) exercising the slow sequence bit-refill path.
+/// - XXH64 streaming (`Xxh64Hasher`) vs one-shot (`xxh64`) & `zstd_checksum` across lane boundaries.
+/// - Multi-block frames (>256 KiB) with Raw fallback rollback, RLE, Compressed, and `decompress_into` reuse.
+namespace zstd
+
+/// Build a hand-crafted single-block compressed Zstd frame with explicit literals and sequences
+/// using RLE FSE tables (all sequences share the same `(ll_code, of_code, ml_code)`), allowing
+/// deterministic unit testing of exact decoder match offsets, match lengths, and `total_bits > 56`.
+@overflow(wrap)
+priv fn build_rle_seq_frame(
+    literals: [u8],
+    ll_code: u8,
+    ll_extra: u32,
+    ll_nb: u8,
+    of_code: u8,
+    of_extra: u32,
+    of_nb: u8,
+    ml_code: u8,
+    ml_extra: u32,
+    ml_nb: u8,
+    seq_count: u64,
+    total_regen: u64,
+) -> Vec<u8> {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(literals.len() + 64u64)
+
+    // Raw literals header (size_format 0/1/3 depending on len).
+    let llen: u64 = literals.len()
+    if llen < 32u64 {
+        body.push_byte(((llen << 3u64) & 0xFFu64).to_u8())
+    } else if llen < 4096u64 {
+        let v: u64 = (llen << 4u64) | 4u64
+        body.push_byte((v & 0xFFu64).to_u8())
+        body.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+    } else {
+        let v: u64 = (llen << 4u64) | 12u64
+        body.push_byte((v & 0xFFu64).to_u8())
+        body.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+        body.push_byte(((v >> 16u64) & 0xFFu64).to_u8())
+    }
+    body.push_bytes(literals)
+
+    // Sequence count (supports 1..127).
+    body.push_byte(seq_count.to_u8())
+    // Compression modes: LL=RLE(1), OF=RLE(1), ML=RLE(1), reserved=0 => 0b01_01_01_00 = 0x54.
+    body.push_byte(0x54u8)
+    body.push_byte(ll_code)
+    body.push_byte(of_code)
+    body.push_byte(ml_code)
+
+    // Reverse bitstream: for each sequence in reverse order, write LL_extra, ML_extra, OF_extra.
+    // Since all modes are RLE (0 state bits), no FSE state bits are written; only sentinel `1`.
+    let bw: BitWriter = bw_with_capacity(32u64)
+    let k: u64 = 0u64
+    while k < seq_count {
+        bw_write_bits(mut bw, ll_extra.to_u64(), ll_nb)
+        bw_write_bits(mut bw, ml_extra.to_u64(), ml_nb)
+        bw_write_bits(mut bw, of_extra.to_u64(), of_nb)
+        k += 1u64
+    }
+    bw_finish_sentinel(mut bw)
+    let bs: std.bytes.Bytes = bw_into_bytes(move bw)
+    body.push_bytes(bs.view_of())
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    // Frame header: magic + non-single-segment 128 KiB window (win_desc = 0x38) + 4-byte FCS (FHD = 0x80).
+    out.push_u32_le(ZSTD_MAGIC)
+    out.push_byte(0x80u8)
+    out.push_byte(0x38u8)
+    out.push_u32_le(total_regen.to_u32())
+    write_block_header(mut out, true, .Compressed, body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+test "v020 match copy fast-paths across overlap offsets 1..4096 and short medium long lengths" {
+    // Direct deterministic decoder tests for every offset class (RLE=1, sub-word 2/3/4/7,
+    // word 8, sub-SIMD 15, SIMD 16/17/32/64, large 512/4096) x short/medium/long match lengths.
+    let offsets: [u64; 13] = [
+        1u64, 2u64, 3u64, 4u64, 7u64, 8u64, 15u64, 16u64, 17u64, 32u64, 64u64, 512u64, 4096u64,
+    ]
+    let match_lens: [u64; 7] = [3u64, 4u64, 7u64, 8u64, 17u64, 45u64, 300u64]
+
+    for off in offsets {
+        // Seed `off` distinct non-trivial literal bytes.
+        let seed: Vec<u8> = Vec.with_capacity_u8(off)
+        let i: u64 = 0u64
+        while i < off {
+            seed.push(((i * 37u64 + 13u64) & 0xFFu64).to_u8())
+            i += 1u64
+        }
+        let (ll_c, ll_ex) = encode_ll_fast(off.to_u32())
+        let ll_nb: u8 = ENC_LL_NB[ll_c.to_u64()]
+        // Offset_Value = off + 3 (non-repeat offset).
+        let (of_c, of_ex) = encode_of_fast((off + 3u64).to_u32())
+        let of_nb: u8 = of_c
+
+        for mlen in match_lens {
+            let (ml_c, ml_ex) = encode_ml_fast(mlen.to_u32())
+            let ml_nb: u8 = ENC_ML_NB[ml_c.to_u64()]
+            let frame: Vec<u8> = build_rle_seq_frame(
+                seed.view_of(),
+                ll_c, ll_ex.to_u32(), ll_nb,
+                of_c, of_ex, of_nb,
+                ml_c, ml_ex.to_u32(), ml_nb,
+                1u64,
+                off + mlen,
+            )
+            let decoded: Vec<u8> = decompress(frame.view_of())?
+            assert decoded.len() == off + mlen
+            let j: u64 = 0u64
+            while j < off {
+                assert decoded[j] == seed[j]
+                j += 1u64
+            }
+            while j < off + mlen {
+                assert decoded[j] == decoded[j - off]
+                j += 1u64
+            }
+        }
+    }
+
+    // Full encoder -> decoder roundtrip across levels 1, 3, 5 with mixed offsets 1..4096.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40000u64)
+    for off in offsets {
+        let seed_len: u64 = off
+        let rep_len: u64 = if off < 64u64 { 260u64 } else { off + 120u64 }
+        let start: u64 = buf.len()
+        let k: u64 = 0u64
+        while k < seed_len {
+            buf.push_byte(((k * 53u64 + off * 11u64 + 7u64) & 0xFFu64).to_u8())
+            k += 1u64
+        }
+        let m: u64 = 0u64
+        while m < rep_len {
+            let b: u8 = buf.view_of()[start + (m % off)]
+            buf.push_byte(b)
+            m += 1u64
+        }
+        buf.push_str("##SEP##")
+    }
+    let payload: Vec<u8> = buf.into_vec()
+    let levels: [u8; 3] = [1u8, 3u8, 5u8]
+    let reusable: std.bytes.Bytes = std.bytes.Bytes.new()
+    for lvl in levels {
+        let opts: CompressOptions = CompressOptions {
+            level: lvl,
+            checksum: true,
+            dict_id: .None,
+            single_segment: true,
+            window_log: 17u8,
+        }
+        let z: Vec<u8> = compress_with_options(payload.view_of(), opts)?
+        assert z.len() < payload.len() / 2u64
+        reusable.clear()
+        let wrote: u64 = decompress_into(z.view_of(), mut reusable, DecodeLimits.default())?
+        assert wrote == payload.len()
+        assert reusable.view_of() == payload.view_of()
+    }
+}
+
+test "v020 huff0 1-stream and 4-stream lut direct and fse weights plus corrupt checks" {
+    // Case A: <= 128 symbols (direct 4-bit weights path for small alphabet, FSE weights for medium).
+    let counts_small: [u32; 256] = [0u32; 256]
+    let s: u64 = 0u64
+    while s < 12u64 {
+        counts_small[65u64 + s] = ((12u64 - s) * (12u64 - s) * 3u64).to_u32()
+        s += 1u64
+    }
+    let enc_small: HuffEncTable = build_huff_enc_from_counts(counts_small)?
+    let hdr_small: std.bytes.Bytes = std.bytes.Bytes.new()
+    huff_enc_write_header(enc_small, mut hdr_small)?
+    let lut: Vec<u16> = Vec.new<u16>()
+    let (mb_small, used_small) = read_huffman_lut_into(hdr_small.view_of(), mut lut)?
+    assert used_small == hdr_small.len()
+    assert mb_small == enc_small.max_bits
+
+    // Case B: > 128 symbols (forces FSE-compressed interleaved weights header via stack buffers).
+    let counts_wide: [u32; 256] = [0u32; 256]
+    s = 0u64
+    while s < 180u64 {
+        counts_wide[s] = (1u64 + ((s * 17u64) % 29u64) + if s < 16u64 { 200u64 } else { 0u64 }).to_u32()
+        s += 1u64
+    }
+    let enc_wide: HuffEncTable = build_huff_enc_from_counts(counts_wide)?
+    assert enc_wide.last_symbol > 128u8
+    let hdr_wide: std.bytes.Bytes = std.bytes.Bytes.new()
+    huff_enc_write_header(enc_wide, mut hdr_wide)?
+    // Header byte < 128 proves FSE-compressed weights were emitted.
+    assert hdr_wide.view_of()[0u64] < 128u8
+    let lut_wide: Vec<u16> = Vec.new<u16>()
+    let (mb_wide, used_wide) = read_huffman_lut_into(hdr_wide.view_of(), mut lut_wide)?
+    assert used_wide == hdr_wide.len()
+    assert mb_wide == enc_wide.max_bits
+
+    // Test 1-stream and 4-stream across critical segment & unroll boundaries.
+    let lens: [u64; 14] = [
+        2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 15u64, 16u64, 17u64, 63u64, 255u64, 257u64, 2048u64,
+    ]
+    let out_buf: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
+
+    for n in lens {
+        let p_small: Vec<u8> = Vec.with_capacity_u8(n)
+        let p_wide: Vec<u8> = Vec.with_capacity_u8(n)
+        let i: u64 = 0u64
+        while i < n {
+            p_small.push((65u64 + ((i * 7u64 + 3u64) % 12u64)).to_u8())
+            p_wide.push(((i * 13u64 + 5u64) % 180u64).to_u8())
+            i += 1u64
+        }
+
+        // 1-stream direct LUT decode (small & wide).
+        let s1: std.bytes.Bytes = std.bytes.Bytes.new()
+        huff_enc_stream(enc_small, p_small.view_of(), mut s1)
+        decode_huffman_1stream_lut(lut.view_of(), mb_small, s1.view_of(), mut out_buf, n)?
+        assert out_buf.slice_u8(0u64, n) == p_small.view_of()
+
+        let s1w: std.bytes.Bytes = std.bytes.Bytes.new()
+        huff_enc_stream(enc_wide, p_wide.view_of(), mut s1w)
+        decode_huffman_1stream_lut(lut_wide.view_of(), mb_wide, s1w.view_of(), mut out_buf, n)?
+        assert out_buf.slice_u8(0u64, n) == p_wide.view_of()
+
+        // 4-stream interleaved LUT decode for n >= 6 (RFC 8878 §4.2.2 minimum; covers tail and 4x4 loop).
+        if n >= 6u64 {
+            let s4: std.bytes.Bytes = std.bytes.Bytes.new()
+            huff_enc_4streams(enc_small, p_small.view_of(), mut s4)?
+            let raw4: [u8] = s4.view_of()
+            let j1: u64 = read_u16_le(raw4, 0u64).to_u64()
+            let j2: u64 = j1 + read_u16_le(raw4, 2u64).to_u64()
+            let j3: u64 = j2 + read_u16_le(raw4, 4u64).to_u64()
+            let body4: [u8] = raw4[6u64..raw4.len()]
+            decode_huffman_4streams_lut(
+                lut.view_of(), mb_small,
+                body4[0u64..j1], body4[j1..j2], body4[j2..j3], body4[j3..body4.len()],
+                mut out_buf, n,
+            )?
+            assert out_buf.slice_u8(0u64, n) == p_small.view_of()
+
+            let s4w: std.bytes.Bytes = std.bytes.Bytes.new()
+            huff_enc_4streams(enc_wide, p_wide.view_of(), mut s4w)?
+            let raw4w: [u8] = s4w.view_of()
+            let wj1: u64 = read_u16_le(raw4w, 0u64).to_u64()
+            let wj2: u64 = wj1 + read_u16_le(raw4w, 2u64).to_u64()
+            let wj3: u64 = wj2 + read_u16_le(raw4w, 4u64).to_u64()
+            let body4w: [u8] = raw4w[6u64..raw4w.len()]
+            decode_huffman_4streams_lut(
+                lut_wide.view_of(), mb_wide,
+                body4w[0u64..wj1], body4w[wj1..wj2], body4w[wj2..wj3], body4w[wj3..body4w.len()],
+                mut out_buf, n,
+            )?
+            assert out_buf.slice_u8(0u64, n) == p_wide.view_of()
+        } else {
+            let s4_short: std.bytes.Bytes = std.bytes.Bytes.new()
+            let short_err = try { huff_enc_4streams(enc_small, p_small.view_of(), mut s4_short)? }
+            assert short_err is .Err(.InvalidLiteralsHeader)
+        }
+    }
+
+    // Corrupt stream checks: zero-byte sentinel, empty stream, and wrong regen_size must fail cleanly.
+    let zero_stream: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let bad0 = try { decode_huffman_1stream_lut(lut.view_of(), mb_small, zero_stream, mut out_buf, 4u64)? }
+    assert bad0 is .Err(.CorruptSequencesStream)
+
+    let empty_stream: [u8; 0] = []
+    let bad1 = try { decode_huffman_1stream_lut(lut.view_of(), mb_small, empty_stream, mut out_buf, 1u64)? }
+    assert bad1 is .Err(.UnexpectedEof)
+
+    let valid_s: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sample4: [u8; 4] = [65u8, 66u8, 67u8, 68u8]
+    huff_enc_stream(enc_small, sample4, mut valid_s)
+    let bad2 = try { decode_huffman_1stream_lut(lut.view_of(), mb_small, valid_s.view_of(), mut out_buf, 5u64)? }
+    assert bad2 is .Err(.CorruptLiteralsStream)
+}
+
+test "v020 fse static predef parity rle repeat custom and wide extra bits slow path" {
+    // 1. Verify pre-baked static PREDEF_{LL,ML,OF}_SEQ match dynamic bake_seq_fse_from_table bit-for-bit.
+    let ll_dyn: Vec<u64> = Vec.new<u64>()
+    let ll_tbl: FseTable = predefined_ll_table()?
+    bake_seq_fse_from_table(ll_tbl, 0u8, mut ll_dyn)
+    assert ll_dyn.view_of() == PREDEF_LL_SEQ
+
+    let of_dyn: Vec<u64> = Vec.new<u64>()
+    let of_tbl: FseTable = predefined_of_table()?
+    bake_seq_fse_from_table(of_tbl, 1u8, mut of_dyn)
+    assert of_dyn.view_of() == PREDEF_OF_SEQ
+
+    let ml_dyn: Vec<u64> = Vec.new<u64>()
+    let ml_tbl: FseTable = predefined_ml_table()?
+    bake_seq_fse_from_table(ml_tbl, 2u8, mut ml_dyn)
+    assert ml_dyn.view_of() == PREDEF_ML_SEQ
+
+    // 2. Verify pre-baked static O(1) PREDEF_{LL,ML,OF}_ENC / _ST match build_fse_enc_from_probs.
+    let ll_enc: FseEncTable = build_fse_enc_from_probs(LL_DEFAULT_PROBS, LL_DEFAULT_LOG, LL_MAX_SYMBOL)?
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert ll_enc.sym_enc[i] == PREDEF_LL_ENC[i]
+        i += 1u64
+    }
+    assert ll_enc.state_table[0u64..64u64] == PREDEF_LL_ST
+
+    let of_enc: FseEncTable = build_fse_enc_from_probs(OF_DEFAULT_PROBS, OF_DEFAULT_LOG, OF_MAX_SYMBOL)?
+    i = 0u64
+    while i < 64u64 {
+        assert of_enc.sym_enc[i] == PREDEF_OF_ENC[i]
+        i += 1u64
+    }
+    assert of_enc.state_table[0u64..32u64] == PREDEF_OF_ST
+
+    let ml_enc: FseEncTable = build_fse_enc_from_probs(ML_DEFAULT_PROBS, ML_DEFAULT_LOG, ML_MAX_SYMBOL)?
+    i = 0u64
+    while i < 64u64 {
+        assert ml_enc.sym_enc[i] == PREDEF_ML_ENC[i]
+        i += 1u64
+    }
+    assert ml_enc.state_table[0u64..64u64] == PREDEF_ML_ST
+
+    // 3. Exercise wide extra-bit sequences (16-bit LL + 15-bit ML + 16-bit OF = 47 extra bits,
+    // plus 2-sequence block hitting the exact 128 KiB MAX_BLOCK_SIZE boundary and slow bit-refill path).
+    let big_lits: Vec<u8> = pseudo_random_bytes(65536u64, 0x5150u64)
+    let (ll_c, ll_ex) = encode_ll_fast(65536u32)
+    let (of_c, of_ex) = encode_of_fast(65536u32 + 3u32)
+    let (ml_c, ml_ex) = encode_ml_fast(65536u32)
+    let frame_wide: Vec<u8> = build_rle_seq_frame(
+        big_lits.view_of(),
+        ll_c, ll_ex.to_u32(), ENC_LL_NB[ll_c.to_u64()],
+        of_c, of_ex, of_c,
+        ml_c, ml_ex.to_u32(), ENC_ML_NB[ml_c.to_u64()],
+        1u64,
+        131072u64,
+    )
+    let dec_wide: Vec<u8> = decompress(frame_wide.view_of())?
+    assert dec_wide.len() == 131072u64
+    assert dec_wide.view_of()[0u64..65536u64] == big_lits.view_of()
+    assert dec_wide.view_of()[65536u64..131072u64] == big_lits.view_of()
+
+    // 2-sequence wide block (2 x (32768 LL + 32768 ML) = 131072 B, exercising seq_i < last_seq slow refill).
+    let (ll_c2, ll_ex2) = encode_ll_fast(32768u32)
+    let (of_c2, of_ex2) = encode_of_fast(32768u32 + 3u32)
+    let (ml_c2, ml_ex2) = encode_ml_fast(32768u32)
+    let frame_wide2: Vec<u8> = build_rle_seq_frame(
+        big_lits.view_of(),
+        ll_c2, ll_ex2.to_u32(), ENC_LL_NB[ll_c2.to_u64()],
+        of_c2, of_ex2, of_c2,
+        ml_c2, ml_ex2.to_u32(), ENC_ML_NB[ml_c2.to_u64()],
+        2u64,
+        131072u64,
+    )
+    let dec_wide2: Vec<u8> = decompress(frame_wide2.view_of())?
+    assert dec_wide2.len() == 131072u64
+    assert dec_wide2.view_of()[0u64..32768u64] == big_lits.view_of()[0u64..32768u64]
+    assert dec_wide2.view_of()[32768u64..65536u64] == big_lits.view_of()[0u64..32768u64]
+    assert dec_wide2.view_of()[65536u64..98304u64] == big_lits.view_of()[32768u64..65536u64]
+    assert dec_wide2.view_of()[98304u64..131072u64] == big_lits.view_of()[32768u64..65536u64]
+
+    // 4. Exercise FSE RLE + Repeat + Custom + Predefined across encoder levels 1, 2, 3.
+    // Uniform-period chunks trigger RLE sequence tables; repetitive JSON triggers Custom + Repeat across blocks.
+    let rle_seq_payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6000u64)
+    let p: u64 = 0u64
+    while p < 200u64 {
+        rle_seq_payload.push_str("ABCDEFGH12345678")
+        p += 1u64
+    }
+    let rle_vec: Vec<u8> = rle_seq_payload.into_vec()
+    let lvls: [u8; 3] = [1u8, 2u8, 3u8]
+    for lvl in lvls {
+        let opts: CompressOptions = CompressOptions {
+            level: lvl,
+            checksum: true,
+            dict_id: .None,
+            single_segment: true,
+            window_log: 17u8,
+        }
+        let z: Vec<u8> = compress_with_options(rle_vec.view_of(), opts)?
+        assert z.len() < 128u64
+        assert decompress(z.view_of())? == rle_vec
+    }
+}
+
+test "v020 xxh64 streaming and oneshot lane boundaries" {
+    let lens: [u64; 14] = [
+        0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64, 128u64, 1025u64,
+    ]
+    let seeds: [u64; 3] = [0u64, 0x9E37_79B1u64, 0xDEAD_BEEF_CAFE_BABEu64]
+
+    for len in lens {
+        let data: Vec<u8> = xxh_sanity_buffer(len)
+        for seed in seeds {
+            let expected: u64 = xxh64(data.view_of(), seed)
+            // Stream in irregular chunk sizes crossing 32-byte stripe boundaries.
+            let h: Xxh64Hasher = Xxh64Hasher.new(seed)
+            let pos: u64 = 0u64
+            let step: u64 = 1u64
+            while pos < len {
+                let end: u64 = if pos + step < len { pos + step } else { len }
+                h.update(data.view_of()[pos..end])
+                pos = end
+                step = if step >= 37u64 { 3u64 } else { step + 6u64 }
+            }
+            assert h.finish() == expected
+            if seed == 0u64 {
+                assert zstd_checksum(data.view_of()) == (expected & 0xFFFF_FFFFu64).to_u32()
+            }
+        }
+    }
+}
+
+test "v020 multi-block raw rollback rle treeless and decompress_into reuse" {
+    // Construct a 4-block (~128 KiB) frame with `window_log = 15` (32 KiB max block size):
+    // Block 0 (32 KiB): Compressed repetitive JSON -> establishes Huffman tree, FSE tables, repeat offsets.
+    // Block 1 (32 KiB): Incompressible random bytes -> tentative compress fails to shrink -> `out.truncate(hdr_pos)` Raw rollback!
+    // Block 2 (32 KiB): Uniform byte -> RLE block.
+    // Block 3 (32 KiB): Compressed repetitive JSON -> exercises Treeless Huffman + Repeat FSE + preserved repeat offsets after rollback!
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(135000u64)
+    let j0: Vec<u8> = repetitive_json_payload(420u64)
+    b.push_bytes(j0.view_of()[0u64..32768u64])
+    let rnd: Vec<u8> = pseudo_random_bytes(32768u64, 0xA1B2_C3D4u64)
+    b.push_bytes(rnd.view_of())
+    let before_rle: u64 = b.len()
+    b.resize(before_rle + 32768u64, 0x5Au8)
+    let j3: Vec<u8> = repetitive_json_payload(420u64)
+    b.push_bytes(j3.view_of()[0u64..32768u64])
+    let raw: Vec<u8> = b.into_vec()
+    assert raw.len() == 131072u64
+
+    let dst: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lvls: [u8; 3] = [1u8, 2u8, 3u8]
+    for lvl in lvls {
+        let opts: CompressOptions = CompressOptions {
+            level: lvl,
+            checksum: true,
+            dict_id: .None,
+            single_segment: false,
+            window_log: 15u8,
+        }
+        let z: Vec<u8> = compress_with_options(raw.view_of(), opts)?
+        assert z.len() < raw.len() / 2u64
+        dst.clear()
+        let wrote: u64 = decompress_into(z.view_of(), mut dst, DecodeLimits.default())?
+        assert wrote == raw.len()
+        assert dst.view_of() == raw.view_of()
+    }
+}

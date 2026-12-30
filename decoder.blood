@@ -1,7 +1,8 @@
-/// High-performance RFC 8878 Zstandard decoder supporting all 3 block types, 1- and 4-stream
-/// Huffman literals (with direct or FSE weights and Treeless reuse), Predefined/RLE/FSE/Repeat
-/// sequences, repeat-offset history, overlapping match copies, XXH64 content checksums,
-/// raw and formatted dictionaries, skippable frames, multi-frame streams, and anti-zip-bomb limits.
+/// High-performance RFC 8878 Zstandard decoder supporting all 3 block types, interleaved 4-stream
+/// and unrolled 1-stream Huffman literals (with direct or FSE weights and Treeless reuse),
+/// Predefined/RLE/FSE/Repeat sequences, repeat-offset history, SIMD `SpareWriter` match copies,
+/// XXH64 content checksums, raw and formatted dictionaries, skippable frames, multi-frame streams,
+/// and anti-zip-bomb limits.
 namespace zstd
 
 /// RFC 8878 §3.1.1.3.2.1.2 Literal Length baseline table (codes `0..=35`).
@@ -45,39 +46,50 @@ priv const ML_EXTRA_BITS: [u8; 53] = [
 ]
 
 /// Persistent per-frame decoder state reused across blocks in a single frame.
+/// Table source kinds: `0` = uninitialized, `1` = predefined const, `2` = RLE 1-entry, `3` = custom Vec.
 priv struct FrameState {
-    priv huff: HuffmanTable,
-    priv fse_ll: FseTable,
-    priv fse_of: FseTable,
-    priv fse_ml: FseTable,
-    priv ll_rle: Option<u8>,
-    priv of_rle: Option<u8>,
-    priv ml_rle: Option<u8>,
-    priv ll_ready: bool,
-    priv of_ready: bool,
-    priv ml_ready: bool,
+    priv huff_lut: Vec<u16>,
+    priv huff_max_bits: u8,
+    priv ll_kind: u8,
+    priv of_kind: u8,
+    priv ml_kind: u8,
+    priv ll_log: u8,
+    priv of_log: u8,
+    priv ml_log: u8,
+    priv ll_rle: [u64; 1],
+    priv of_rle: [u64; 1],
+    priv ml_rle: [u64; 1],
+    priv ll_custom: Vec<u64>,
+    priv of_custom: Vec<u64>,
+    priv ml_custom: Vec<u64>,
     priv rep0: u32,
     priv rep1: u32,
     priv rep2: u32,
-    priv literals_buf: std.bytes.Bytes,
+    priv literals_buf: buf<u8>,
+    priv literals_len: u64,
 }
 
 priv fn frame_state_new() -> FrameState {
     FrameState {
-        huff: HuffmanTable.empty(),
-        fse_ll: FseTable.empty(LL_MAX_SYMBOL),
-        fse_of: FseTable.empty(OF_MAX_SYMBOL),
-        fse_ml: FseTable.empty(ML_MAX_SYMBOL),
-        ll_rle: .None,
-        of_rle: .None,
-        ml_rle: .None,
-        ll_ready: false,
-        of_ready: false,
-        ml_ready: false,
+        huff_lut: Vec.new<u16>(),
+        huff_max_bits: 0u8,
+        ll_kind: 0u8,
+        of_kind: 0u8,
+        ml_kind: 0u8,
+        ll_log: 0u8,
+        of_log: 0u8,
+        ml_log: 0u8,
+        ll_rle: [0u64; 1],
+        of_rle: [0u64; 1],
+        ml_rle: [0u64; 1],
+        ll_custom: Vec.new<u64>(),
+        of_custom: Vec.new<u64>(),
+        ml_custom: Vec.new<u64>(),
         rep0: 1u32,
         rep1: 4u32,
         rep2: 8u32,
-        literals_buf: std.bytes.Bytes.new(),
+        literals_buf: std.buf.new<u8>(),
+        literals_len: 0u64,
     }
 }
 
@@ -86,117 +98,97 @@ priv fn frame_state_init_dict(mut st: FrameState, dict: Dictionary) {
     st.rep1 = dict.offset_hist[1u64]
     st.rep2 = dict.offset_hist[2u64]
     if dict.formatted {
-        st.huff = dict.huffman.clone()
-        st.fse_ll = dict.fse_ll.clone()
-        st.fse_of = dict.fse_of.clone()
-        st.fse_ml = dict.fse_ml.clone()
-        st.ll_rle = .None
-        st.of_rle = .None
-        st.ml_rle = .None
-        st.ll_ready = st.fse_ll.is_initialized()
-        st.of_ready = st.fse_of.is_initialized()
-        st.ml_ready = st.fse_ml.is_initialized()
+        if dict.huffman.is_initialized() {
+            st.huff_max_bits = bake_huffman_lut_from_table(dict.huffman, mut st.huff_lut)
+        }
+        if dict.fse_ll.is_initialized() {
+            st.ll_log = bake_seq_fse_from_table(dict.fse_ll, 0u8, mut st.ll_custom)
+            st.ll_kind = 3u8
+        }
+        if dict.fse_of.is_initialized() {
+            st.of_log = bake_seq_fse_from_table(dict.fse_of, 1u8, mut st.of_custom)
+            st.of_kind = 3u8
+        }
+        if dict.fse_ml.is_initialized() {
+            st.ml_log = bake_seq_fse_from_table(dict.fse_ml, 2u8, mut st.ml_custom)
+            st.ml_kind = 3u8
+        }
     }
 }
 
-/// Resolve an RFC 8878 §3.1.1.5 encoded offset value against the 3-entry repeat-offset history,
+/// Resolve an RFC 8878 §3.1.1.5 encoded offset value against register-resident repeat offsets,
 /// updating `(rep0, rep1, rep2)` in place and returning the resolved match offset (`0` if invalid).
 @inline(always)
-priv fn resolve_offset(mut st: FrameState, of_val: u32, ll: u32) -> u32 {
+@overflow(wrap)
+priv fn resolve_offset_regs(
+    mut rep0: u32,
+    mut rep1: u32,
+    mut rep2: u32,
+    of_val: u32,
+    ll: u32,
+) -> u32 {
     if ll > 0u32 {
-        if of_val == 1u32 {
-            st.rep0
-        } else if of_val == 2u32 {
-            let actual: u32 = st.rep1
-            st.rep1 = st.rep0
-            st.rep0 = actual
+        if of_val > 3u32 {
+            let actual: u32 = of_val - 3u32
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = actual
             actual
-        } else if of_val == 3u32 {
-            let actual: u32 = st.rep2
-            st.rep2 = st.rep1
-            st.rep1 = st.rep0
-            st.rep0 = actual
+        } else if of_val == 1u32 {
+            rep0
+        } else if of_val == 2u32 {
+            let actual: u32 = rep1
+            rep1 = rep0
+            rep0 = actual
             actual
         } else {
-            let actual: u32 = of_val - 3u32
-            st.rep2 = st.rep1
-            st.rep1 = st.rep0
-            st.rep0 = actual
+            let actual: u32 = rep2
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = actual
             actual
         }
     } else {
-        if of_val == 1u32 {
-            let actual: u32 = st.rep1
-            st.rep1 = st.rep0
-            st.rep0 = actual
+        if of_val > 3u32 {
+            let actual: u32 = of_val - 3u32
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = actual
+            actual
+        } else if of_val == 1u32 {
+            let actual: u32 = rep1
+            rep1 = rep0
+            rep0 = actual
             actual
         } else if of_val == 2u32 {
-            let actual: u32 = st.rep2
-            st.rep2 = st.rep1
-            st.rep1 = st.rep0
-            st.rep0 = actual
-            actual
-        } else if of_val == 3u32 {
-            // Saturate at 0 so malformed dictionaries with rep0 == 0 fail with InvalidOffset instead of trapping.
-            let actual: u32 = if st.rep0 > 0u32 { st.rep0 - 1u32 } else { 0u32 }
-            st.rep2 = st.rep1
-            st.rep1 = st.rep0
-            st.rep0 = actual
+            let actual: u32 = rep2
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = actual
             actual
         } else {
-            let actual: u32 = of_val - 3u32
-            st.rep2 = st.rep1
-            st.rep1 = st.rep0
-            st.rep0 = actual
+            // Saturate at 0 so malformed dictionaries with rep0 == 0 fail with InvalidOffset instead of trapping.
+            let actual: u32 = if rep0 > 0u32 { rep0 - 1u32 } else { 0u32 }
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = actual
             actual
         }
     }
 }
 
-/// Fast match copy into `out`, handling non-overlapping bulk copies, 1-byte RLE fills,
-/// overlapping matches via exponential doubling, and dictionary back-references.
-@inline
-priv fn copy_match(
-    mut out: std.bytes.Bytes,
+/// Cold path for match copies whose offset reaches past `frame_start` into dictionary content.
+@cold
+@overflow(wrap)
+priv fn copy_match_dict_spare(
+    mut w: std.bytes.SpareWriter,
     frame_start: u64,
     window_size: u64,
     dict_content: [u8],
     offset: u64,
     match_len: u64,
 ) -> () fails { ZstdError } {
-    if offset == 0u64 {
-        fail .InvalidOffset { offset }
-    }
-    let cur_len: u64 = out.len()
-    let frame_written: u64 = cur_len - frame_start
-
-    if offset <= frame_written {
-        if frame_written > window_size && offset > window_size {
-            fail .InvalidOffset { offset }
-        }
-        let src: u64 = cur_len - offset
-        if offset >= match_len {
-            out.resize(cur_len + match_len, 0u8)
-            out.copy_within(cur_len, src, match_len)
-        } else if offset == 1u64 {
-            let fill: u8 = out.byte(src)
-            out.resize(cur_len + match_len, fill)
-        } else {
-            // Overlapping repeat copy via exponential doubling: O(log(match_len / offset)) copies.
-            out.resize(cur_len + match_len, 0u8)
-            let copied: u64 = offset
-            out.copy_within(cur_len, src, copied)
-            while copied < match_len {
-                let rem: u64 = match_len - copied
-                let chunk: u64 = if copied < rem { copied } else { rem }
-                out.copy_within(cur_len + copied, cur_len, chunk)
-                copied += chunk
-            }
-        }
-        return
-    }
-
-    // Offset reaches past frame start into dictionary content (only allowed while frame_written <= window_size).
+    let frame_written: u64 = w.total_len() - frame_start
     if frame_written > window_size {
         fail .InvalidOffset { offset }
     }
@@ -207,44 +199,51 @@ priv fn copy_match(
     }
     let dict_start: u64 = dict_len - from_dict
     if match_len <= from_dict {
-        out.push_bytes(dict_content[dict_start..dict_start + match_len])
+        w.push_bytes(dict_content[dict_start..dict_start + match_len])
         return
     }
-    // Match spans dictionary tail and continues into the frame output.
-    out.push_bytes(dict_content[dict_start..dict_len])
+    // Match spans dictionary tail and continues (possibly overlapping) into the frame output.
+    w.push_bytes(dict_content[dict_start..dict_len])
     let rem_len: u64 = match_len - from_dict
-    let new_cur: u64 = out.len()
-    let avail: u64 = new_cur - frame_start
-    if avail >= rem_len {
-        out.resize(new_cur + rem_len, 0u8)
-        out.copy_within(new_cur, frame_start, rem_len)
-    } else {
-        out.resize(new_cur + rem_len, 0u8)
-        let copied: u64 = 0u64
-        while copied < rem_len {
-            let chunk_avail: u64 = avail + copied
-            let left: u64 = rem_len - copied
-            let chunk: u64 = if chunk_avail < left { chunk_avail } else { left }
-            out.copy_within(new_cur + copied, frame_start, chunk)
-            copied += chunk
-        }
-    }
+    let avail: u64 = w.total_len() - frame_start
+    w.copy_within(avail, rem_len)
 }
 
-/// Decode the literals section of a compressed block into `st.literals_buf`, returning bytes consumed.
+/// Read `nb` bits (`0..=56`) from reverse stream `src` at `bit_end`, failing `.CorruptSequencesStream`
+/// if fewer than `nb` bits remain.
+@inline(always)
+@overflow(wrap)
+priv fn rev_read_bits_checked(src: [u8], mut bit_end: u64, nb: u64) -> u64 fails { ZstdError } {
+    if nb == 0u64 {
+        return 0u64
+    }
+    if nb > bit_end {
+        fail .CorruptSequencesStream
+    }
+    let w: u64 = if bit_end >= 64u64 {
+        std.bytes.load_u64_le(src, ((bit_end + 7u64) >> 3u64) - 8u64) << ((0u64 - bit_end) & 7u64)
+    } else {
+        load_tail_u64_le(src) << (64u64 - bit_end)
+    }
+    bit_end -= nb
+    (w >> 1u64) >> (63u64 - nb)
+}
+
+/// Decode the literals section of a compressed block.
+/// For Raw literals (`ls_type == 0`), avoids copying by returning `(used, true, raw_start, raw_end)`
+/// pointing directly into `raw`; otherwise writes into `st.literals_buf` and returns `(used, false, 0, regen_size)`.
+@overflow(wrap)
 priv fn decode_literals_section(
     raw: [u8],
     max_block_len: u64,
     mut st: FrameState,
-) -> u64 fails { ZstdError } {
+) -> (u64, bool, u64, u64) fails { ZstdError } {
     if raw.is_empty() {
         fail .InvalidLiteralsHeader
     }
     let b0: u8 = raw[0u64]
     let ls_type: u8 = b0 & 3u8
     let size_format: u8 = (b0 >> 2u8) & 3u8
-
-    st.literals_buf.clear()
 
     if ls_type == 0u8 || ls_type == 1u8 {
         // Raw (0) or RLE (1) literals.
@@ -275,15 +274,24 @@ priv fn decode_literals_section(
             if raw.len() - hdr_len < regen_size {
                 fail .InvalidLiteralsHeader
             }
-            st.literals_buf.push_bytes(raw[hdr_len..hdr_len + regen_size])
-            return hdr_len + regen_size
+            return (hdr_len + regen_size, true, hdr_len, hdr_len + regen_size)
         }
         if raw.len() - hdr_len < 1u64 {
             fail .InvalidLiteralsHeader
         }
         let fill: u8 = raw[hdr_len]
-        st.literals_buf.resize(regen_size, fill)
-        return hdr_len + 1u64
+        if st.literals_buf.len() < regen_size {
+            st.literals_buf = std.buf.filled<u8>(regen_size, fill)
+        } else {
+            let dst_rle: [u8] = st.literals_buf.slice_u8_mut(0u64, regen_size)
+            let fi: u64 = 0u64
+            while fi < regen_size {
+                dst_rle[fi] = fill
+                fi += 1u64
+            }
+        }
+        st.literals_len = regen_size
+        return (hdr_len + 1u64, false, 0u64, regen_size)
     }
 
     // Compressed (2) or Treeless (3) Huffman literals.
@@ -330,20 +338,24 @@ priv fn decode_literals_section(
     let pos: u64 = 0u64
 
     if ls_type == 2u8 {
-        let (tbl, used) = read_huffman_table(payload)?
+        let (mb, used) = read_huffman_lut_into(payload, mut st.huff_lut)?
         if used > comp_size {
             fail .InvalidHuffmanTable
         }
-        st.huff = move tbl
+        st.huff_max_bits = mb
         pos = used
     } else {
-        if !st.huff.is_initialized() {
+        if st.huff_max_bits == 0u8 || st.huff_lut.is_empty() {
             fail .MissingHuffmanTable
         }
     }
 
     let streams: [u8] = payload[pos..comp_size]
-    st.literals_buf.reserve(regen_size)
+    if st.literals_buf.len() < regen_size {
+        st.literals_buf = std.buf.filled<u8>(regen_size, 0u8)
+    }
+    st.literals_len = regen_size
+    let lut: [u16] = st.huff_lut.view_of()
 
     if num_streams == 4u8 {
         if streams.len() < 6u64 {
@@ -356,46 +368,43 @@ priv fn decode_literals_section(
         if j3 > data_part.len() {
             fail .CorruptLiteralsStream
         }
-        decode_huffman_stream(st.huff, data_part[0u64..j1], mut st.literals_buf, regen_size)?
-        decode_huffman_stream(st.huff, data_part[j1..j2], mut st.literals_buf, regen_size)?
-        decode_huffman_stream(st.huff, data_part[j2..j3], mut st.literals_buf, regen_size)?
-        decode_huffman_stream(st.huff, data_part[j3..data_part.len()], mut st.literals_buf, regen_size)?
+        decode_huffman_4streams_lut(
+            lut,
+            st.huff_max_bits,
+            data_part[0u64..j1],
+            data_part[j1..j2],
+            data_part[j2..j3],
+            data_part[j3..data_part.len()],
+            mut st.literals_buf,
+            regen_size,
+        )?
     } else {
-        decode_huffman_stream(st.huff, streams, mut st.literals_buf, regen_size)?
+        decode_huffman_1stream_lut(lut, st.huff_max_bits, streams, mut st.literals_buf, regen_size)?
     }
 
-    if st.literals_buf.len() != regen_size {
-        fail .CorruptLiteralsStream
-    }
-    hdr_len + comp_size
+    (hdr_len + comp_size, false, 0u64, regen_size)
 }
 
 /// Update one sequence FSE table (LL, OF, or ML) according to its 2-bit compression mode.
-/// Returns the number of header bytes consumed from `src`.
+/// Zero allocations for Predefined, RLE, and Repeat; reuses `custom` capacity for FSECompressed.
+@overflow(wrap)
 priv fn update_seq_table(
     mode: u8,
     src: [u8],
     max_sym: u8,
     max_log: u8,
-    kind: u8,
-    mut table: FseTable,
-    mut rle: Option<u8>,
-    mut ready: bool,
+    seq_kind: u8,
+    default_log: u8,
+    mut tbl_kind: u8,
+    mut tbl_log: u8,
+    mut rle_slot: [u64; 1],
+    mut custom: Vec<u64>,
 ) -> u64 fails { ZstdError } {
     if mode == 0u8 {
-        // Predefined
-        if kind == 0u8 {
-            table = predefined_ll_table()?
-        } else if kind == 1u8 {
-            table = predefined_of_table()?
-        } else {
-            table = predefined_ml_table()?
-        }
-        rle = .None
-        ready = true
+        tbl_kind = 1u8
+        tbl_log = default_log
         0u64
     } else if mode == 1u8 {
-        // RLE
         if src.is_empty() {
             fail .InvalidSequencesHeader
         }
@@ -403,28 +412,30 @@ priv fn update_seq_table(
         if sym > max_sym {
             fail .InvalidSequencesHeader
         }
-        rle = .Some(sym)
-        ready = true
+        rle_slot[0u64] = pack_seq_fse_entry(sym, 0u16, 0u8, seq_kind)
+        tbl_kind = 2u8
+        tbl_log = 0u8
         1u64
     } else if mode == 2u8 {
-        // FSECompressed
-        let (tbl, used) = read_fse_table(src, max_sym, max_log)?
-        table = move tbl
-        rle = .None
-        ready = true
+        let (acc_log, used) = read_seq_fse_table_into(src, max_sym, max_log, seq_kind, mut custom)?
+        tbl_kind = 3u8
+        tbl_log = acc_log
         used
     } else {
-        // Repeat
-        if !ready {
+        if tbl_kind == 0u8 {
             fail .MissingFseTable
         }
         0u64
     }
 }
 
-/// Decode and execute the sequences section of a compressed block directly into `out`.
+/// Decode and execute the sequences section of a compressed block directly into `out` via `SpareWriter`
+/// (zero zero-fill, SIMD 16/32-byte match copies, single-refill branchless bit extraction).
+@overflow(wrap)
 priv fn decode_and_execute_sequences(
     raw: [u8],
+    raw_lits: [u8],
+    use_raw_lits: bool,
     max_block_len: u64,
     frame_start: u64,
     window_size: u64,
@@ -473,18 +484,22 @@ priv fn decode_and_execute_sequences(
         pos = 4u64
     }
 
+    let lit_total: u64 = if use_raw_lits { raw_lits.len() } else { st.literals_len }
     if num_seq == 0u32 {
         if pos != raw.len() {
             fail .CorruptSequencesStream
         }
-        let lit_len: u64 = st.literals_buf.len()
-        if lit_len > max_block_len {
-            fail .BlockSizeTooLarge { size: lit_len.to_u32(), max: max_block_len.to_u32() }
+        if lit_total > max_block_len {
+            fail .BlockSizeTooLarge { size: lit_total.to_u32(), max: max_block_len.to_u32() }
         }
-        if out.len() > max_output_size || max_output_size - out.len() < lit_len {
-            fail .OutputLimitExceeded { size: out.len() + lit_len, limit: max_output_size }
+        if out.len() > max_output_size || max_output_size - out.len() < lit_total {
+            fail .OutputLimitExceeded { size: out.len() + lit_total, limit: max_output_size }
         }
-        out.push_bytes(st.literals_buf.view_of())
+        if use_raw_lits {
+            out.push_bytes(raw_lits)
+        } else {
+            out.push_bytes(st.literals_buf.slice_u8(0u64, st.literals_len))
+        }
         return
     }
 
@@ -495,171 +510,191 @@ priv fn decode_and_execute_sequences(
     let of_mode: u8 = (modes >> 4u8) & 3u8
     let ml_mode: u8 = (modes >> 2u8) & 3u8
 
-    let used_ll: u64 = update_seq_table(
-        ll_mode, raw[pos..raw.len()], LL_MAX_SYMBOL, LL_MAX_LOG, 0u8,
-        mut st.fse_ll, mut st.ll_rle, mut st.ll_ready,
+    pos += update_seq_table(
+        ll_mode, raw[pos..raw.len()], LL_MAX_SYMBOL, LL_MAX_LOG, 0u8, LL_DEFAULT_LOG,
+        mut st.ll_kind, mut st.ll_log, mut st.ll_rle, mut st.ll_custom,
     )?
-    pos += used_ll
-    let used_of: u64 = update_seq_table(
-        of_mode, raw[pos..raw.len()], OF_MAX_SYMBOL, OF_MAX_LOG, 1u8,
-        mut st.fse_of, mut st.of_rle, mut st.of_ready,
+    pos += update_seq_table(
+        of_mode, raw[pos..raw.len()], OF_MAX_SYMBOL, OF_MAX_LOG, 1u8, OF_DEFAULT_LOG,
+        mut st.of_kind, mut st.of_log, mut st.of_rle, mut st.of_custom,
     )?
-    pos += used_of
-    let used_ml: u64 = update_seq_table(
-        ml_mode, raw[pos..raw.len()], ML_MAX_SYMBOL, ML_MAX_LOG, 2u8,
-        mut st.fse_ml, mut st.ml_rle, mut st.ml_ready,
+    pos += update_seq_table(
+        ml_mode, raw[pos..raw.len()], ML_MAX_SYMBOL, ML_MAX_LOG, 2u8, ML_DEFAULT_LOG,
+        mut st.ml_kind, mut st.ml_log, mut st.ml_rle, mut st.ml_custom,
     )?
-    pos += used_ml
+
+    let lits: [u8] = if use_raw_lits { raw_lits } else { st.literals_buf.slice_u8(0u64, st.literals_len) }
+    let ll_tbl: [u64] = if st.ll_kind == 1u8 {
+        PREDEF_LL_SEQ
+    } else if st.ll_kind == 2u8 {
+        st.ll_rle
+    } else {
+        st.ll_custom.view_of()
+    }
+    let of_tbl: [u64] = if st.of_kind == 1u8 {
+        PREDEF_OF_SEQ
+    } else if st.of_kind == 2u8 {
+        st.of_rle
+    } else {
+        st.of_custom.view_of()
+    }
+    let ml_tbl: [u64] = if st.ml_kind == 1u8 {
+        PREDEF_ML_SEQ
+    } else if st.ml_kind == 2u8 {
+        st.ml_rle
+    } else {
+        st.ml_custom.view_of()
+    }
+    if ll_tbl.is_empty() || of_tbl.is_empty() || ml_tbl.is_empty() {
+        fail .MissingFseTable
+    }
+    let ll_mask: u64 = ll_tbl.len() - 1u64
+    let of_mask: u64 = of_tbl.len() - 1u64
+    let ml_mask: u64 = ml_tbl.len() - 1u64
 
     let stream: [u8] = raw[pos..raw.len()]
-    let br: ReverseBitReader = rbr_new(stream)
-    rbr_skip_sentinel(mut br, stream)?
-
-    let ll_is_rle: bool = st.ll_rle.is_some()
-    let of_is_rle: bool = st.of_rle.is_some()
-    let ml_is_rle: bool = st.ml_rle.is_some()
-    let ll_rle_sym: u8 = st.ll_rle ?? 0u8
-    let of_rle_sym: u8 = st.of_rle ?? 0u8
-    let ml_rle_sym: u8 = st.ml_rle ?? 0u8
-
-    let ll_state: FseEntry = FseEntry { baseline: 0u16, num_bits: 0u8, symbol: ll_rle_sym }
-    let of_state: FseEntry = FseEntry { baseline: 0u16, num_bits: 0u8, symbol: of_rle_sym }
-    let ml_state: FseEntry = FseEntry { baseline: 0u16, num_bits: 0u8, symbol: ml_rle_sym }
+    let bit_end: u64 = rev_stream_init_bit_end(stream)?
 
     // RFC 8878 §3.1.1.3.2.1.2 initial state order: LL -> OF -> ML.
-    if !ll_is_rle {
-        if !st.fse_ll.is_initialized() {
-            fail .MissingFseTable
-        }
-        let s: u64 = rbr_get_bits(mut br, stream, st.fse_ll.accuracy_log)
-        ll_state = st.fse_ll.decode[s]
-    }
-    if !of_is_rle {
-        if !st.fse_of.is_initialized() {
-            fail .MissingFseTable
-        }
-        let s: u64 = rbr_get_bits(mut br, stream, st.fse_of.accuracy_log)
-        of_state = st.fse_of.decode[s]
-    }
-    if !ml_is_rle {
-        if !st.fse_ml.is_initialized() {
-            fail .MissingFseTable
-        }
-        let s: u64 = rbr_get_bits(mut br, stream, st.fse_ml.accuracy_log)
-        ml_state = st.fse_ml.decode[s]
-    }
-    if rbr_bits_remaining(br) < 0i64 {
-        fail .CorruptSequencesStream
-    }
+    let s_ll: u64 = rev_read_bits_checked(stream, mut bit_end, st.ll_log.to_u64())?
+    let s_of: u64 = rev_read_bits_checked(stream, mut bit_end, st.of_log.to_u64())?
+    let s_ml: u64 = rev_read_bits_checked(stream, mut bit_end, st.ml_log.to_u64())?
 
-    let lit_total: u64 = st.literals_buf.len()
+    let ll_st: u64 = ll_tbl[s_ll & ll_mask]
+    let of_st: u64 = of_tbl[s_of & of_mask]
+    let ml_st: u64 = ml_tbl[s_ml & ml_mask]
+
+    let rep0: u32 = st.rep0
+    let rep1: u32 = st.rep1
+    let rep2: u32 = st.rep2
+
+    let out_rem_limit: u64 = if max_output_size >= out.len() { max_output_size - out.len() } else { 0u64 }
+    let spare_cap: u64 = if max_block_len < out_rem_limit { max_block_len } else { out_rem_limit }
+    let last_seq: u32 = num_seq - 1u32
     let lit_pos: u64 = 0u64
-    let block_decoded: u64 = 0u64
     let seq_i: u32 = 0u32
 
-    while seq_i < num_seq {
-        let ll_code: u8 = ll_state.symbol
-        let of_code: u8 = of_state.symbol
-        let ml_code: u8 = ml_state.symbol
+    let _ = out.write_spare(spare_cap, |mut w| {
+        while seq_i < num_seq {
+            let ll_base: u32 = ll_st.to_u32()
+            let of_base: u32 = of_st.to_u32()
+            let ml_base: u32 = ml_st.to_u32()
+            let eb_of: u64 = (of_st >> 48u64) & 0xFFu64
+            let eb_ml: u64 = (ml_st >> 48u64) & 0xFFu64
+            let eb_ll: u64 = (ll_st >> 48u64) & 0xFFu64
 
-        if ll_code > LL_MAX_SYMBOL || of_code > OF_MAX_SYMBOL || ml_code > ML_MAX_SYMBOL {
-            fail .CorruptSequencesStream
-        }
+            let of_add: u64 = 0u64
+            let ml_add: u64 = 0u64
+            let ll_add: u64 = 0u64
 
-        let ll_base: u32 = LL_BASELINE[ll_code.to_u64()]
-        let ll_nb: u8 = LL_EXTRA_BITS[ll_code.to_u64()]
-        let ml_base: u32 = ML_BASELINE[ml_code.to_u64()]
-        let ml_nb: u8 = ML_EXTRA_BITS[ml_code.to_u64()]
+            if seq_i < last_seq {
+                let nb_ll: u64 = ll_st >> 56u64
+                let nb_ml: u64 = ml_st >> 56u64
+                let nb_of: u64 = of_st >> 56u64
+                let total_bits: u64 = eb_of + eb_ml + eb_ll + nb_ll + nb_ml + nb_of
 
-        // Extra bits order: OF -> ML -> LL.
-        let (obits, ml_add, ll_add) = rbr_get_bits_triple(mut br, stream, of_code, ml_nb, ll_nb)
-        let of_val: u32 = obits.to_u32() + (1u32 << of_code.to_u32())
-        let ll: u32 = ll_base + ll_add.to_u32()
-        let ml: u32 = ml_base + ml_add.to_u32()
+                if bit_end >= 64u64 && total_bits <= 56u64 {
+                    // Single u64 load + 6 branchless extractions (OF, ML, LL extra + LL, ML, OF next states).
+                    let w64: u64 = std.bytes.load_u64_le(stream, ((bit_end + 7u64) >> 3u64) - 8u64)
+                        << ((0u64 - bit_end) & 7u64)
+                    of_add = (w64 >> 1u64) >> (63u64 - eb_of)
+                    let r1: u64 = w64 << eb_of
+                    ml_add = (r1 >> 1u64) >> (63u64 - eb_ml)
+                    let r2: u64 = r1 << eb_ml
+                    ll_add = (r2 >> 1u64) >> (63u64 - eb_ll)
+                    let r3: u64 = r2 << eb_ll
+                    let a_ll: u64 = (r3 >> 1u64) >> (63u64 - nb_ll)
+                    let r4: u64 = r3 << nb_ll
+                    let a_ml: u64 = (r4 >> 1u64) >> (63u64 - nb_ml)
+                    let r5: u64 = r4 << nb_ml
+                    let a_of: u64 = (r5 >> 1u64) >> (63u64 - nb_of)
+                    bit_end -= total_bits
 
-        if rbr_bits_remaining(br) < 0i64 {
-            fail .CorruptSequencesStream
-        }
-
-        // Update FSE states for next sequence in order: LL -> ML -> OF.
-        if seq_i + 1u32 < num_seq {
-            if !ll_is_rle && !ml_is_rle && !of_is_rle {
-                let (a1, a2, a3) = rbr_get_bits_triple(
-                    mut br,
-                    stream,
-                    ll_state.num_bits,
-                    ml_state.num_bits,
-                    of_state.num_bits,
-                )
-                ll_state = st.fse_ll.decode[ll_state.baseline.to_u64() + a1]
-                ml_state = st.fse_ml.decode[ml_state.baseline.to_u64() + a2]
-                of_state = st.fse_of.decode[of_state.baseline.to_u64() + a3]
+                    ll_st = ll_tbl[(((ll_st >> 32u64) & 0xFFFFu64) + a_ll) & ll_mask]
+                    ml_st = ml_tbl[(((ml_st >> 32u64) & 0xFFFFu64) + a_ml) & ml_mask]
+                    of_st = of_tbl[(((of_st >> 32u64) & 0xFFFFu64) + a_of) & of_mask]
+                } else {
+                    of_add = rev_read_bits_checked(stream, mut bit_end, eb_of)?
+                    ml_add = rev_read_bits_checked(stream, mut bit_end, eb_ml)?
+                    ll_add = rev_read_bits_checked(stream, mut bit_end, eb_ll)?
+                    let a_ll: u64 = rev_read_bits_checked(stream, mut bit_end, nb_ll)?
+                    let a_ml: u64 = rev_read_bits_checked(stream, mut bit_end, nb_ml)?
+                    let a_of: u64 = rev_read_bits_checked(stream, mut bit_end, nb_of)?
+                    ll_st = ll_tbl[(((ll_st >> 32u64) & 0xFFFFu64) + a_ll) & ll_mask]
+                    ml_st = ml_tbl[(((ml_st >> 32u64) & 0xFFFFu64) + a_ml) & ml_mask]
+                    of_st = of_tbl[(((of_st >> 32u64) & 0xFFFFu64) + a_of) & of_mask]
+                }
             } else {
-                if !ll_is_rle {
-                    let a: u64 = rbr_get_bits(mut br, stream, ll_state.num_bits)
-                    ll_state = st.fse_ll.decode[ll_state.baseline.to_u64() + a]
+                of_add = rev_read_bits_checked(stream, mut bit_end, eb_of)?
+                ml_add = rev_read_bits_checked(stream, mut bit_end, eb_ml)?
+                ll_add = rev_read_bits_checked(stream, mut bit_end, eb_ll)?
+            }
+
+            let of_val: u32 = of_base + of_add.to_u32()
+            let ll: u32 = ll_base + ll_add.to_u32()
+            let ml: u32 = ml_base + ml_add.to_u32()
+            let ll_u: u64 = ll.to_u64()
+            let ml_u: u64 = ml.to_u64()
+            let seq_bytes: u64 = ll_u + ml_u
+
+            if seq_bytes > w.remaining() {
+                let bd: u64 = w.written_len()
+                if bd + seq_bytes > max_block_len {
+                    fail .BlockSizeTooLarge { size: (bd + seq_bytes).to_u32(), max: max_block_len.to_u32() }
                 }
-                if !ml_is_rle {
-                    let a: u64 = rbr_get_bits(mut br, stream, ml_state.num_bits)
-                    ml_state = st.fse_ml.decode[ml_state.baseline.to_u64() + a]
+                fail .OutputLimitExceeded { size: w.total_len() + seq_bytes, limit: max_output_size }
+            }
+
+            if ll_u > 0u64 {
+                if ll_u > lits.len() - lit_pos {
+                    fail .InvalidMatchLength
                 }
-                if !of_is_rle {
-                    let a: u64 = rbr_get_bits(mut br, stream, of_state.num_bits)
-                    of_state = st.fse_of.decode[of_state.baseline.to_u64() + a]
+                w.push_bytes(lits[lit_pos..lit_pos + ll_u])
+                lit_pos += ll_u
+            }
+
+            let actual_offset: u32 = resolve_offset_regs(mut rep0, mut rep1, mut rep2, of_val, ll)
+            let off_u: u64 = actual_offset.to_u64()
+            let fw: u64 = w.total_len() - frame_start
+            if (off_u - 1u64) < fw && off_u <= window_size {
+                w.copy_within(off_u, ml_u)
+            } else {
+                if off_u == 0u64 {
+                    fail .InvalidOffset { offset: 0u64 }
+                }
+                if ml_u > 0u64 {
+                    copy_match_dict_spare(mut w, frame_start, window_size, dict_content, off_u, ml_u)?
                 }
             }
-            if rbr_bits_remaining(br) < 0i64 {
-                fail .CorruptSequencesStream
+
+            seq_i += 1u32
+        }
+
+        if bit_end != 0u64 {
+            fail .CorruptSequencesStream
+        }
+
+        // Copy any trailing literals after the final sequence.
+        if lit_pos < lits.len() {
+            let rem: u64 = lits.len() - lit_pos
+            if rem > w.remaining() {
+                let bd: u64 = w.written_len()
+                if bd + rem > max_block_len {
+                    fail .BlockSizeTooLarge { size: (bd + rem).to_u32(), max: max_block_len.to_u32() }
+                }
+                fail .OutputLimitExceeded { size: w.total_len() + rem, limit: max_output_size }
             }
+            w.push_bytes(lits[lit_pos..lits.len()])
         }
+    })
 
-        let seq_bytes: u64 = ll.to_u64() + ml.to_u64()
-        if block_decoded + seq_bytes > max_block_len {
-            fail .BlockSizeTooLarge { size: (block_decoded + seq_bytes).to_u32(), max: max_block_len.to_u32() }
-        }
-        if out.len() > max_output_size || max_output_size - out.len() < seq_bytes {
-            fail .OutputLimitExceeded { size: out.len() + seq_bytes, limit: max_output_size }
-        }
-
-        if ll > 0u32 {
-            let llu: u64 = ll.to_u64()
-            if lit_pos > lit_total || lit_total - lit_pos < llu {
-                fail .InvalidMatchLength
-            }
-            out.push_bytes(st.literals_buf.view_range(lit_pos, lit_pos + llu))
-            lit_pos += llu
-        }
-
-        let actual_offset: u32 = resolve_offset(mut st, of_val, ll)
-        if actual_offset == 0u32 {
-            fail .InvalidOffset { offset: 0u64 }
-        }
-        if ml > 0u32 {
-            copy_match(mut out, frame_start, window_size, dict_content, actual_offset.to_u64(), ml.to_u64())?
-        }
-
-        block_decoded += seq_bytes
-        seq_i += 1u32
-    }
-
-    if rbr_bits_remaining(br) != 0i64 {
-        fail .CorruptSequencesStream
-    }
-
-    // Copy any trailing literals after the final sequence.
-    if lit_pos < lit_total {
-        let rem: u64 = lit_total - lit_pos
-        if block_decoded + rem > max_block_len {
-            fail .BlockSizeTooLarge { size: (block_decoded + rem).to_u32(), max: max_block_len.to_u32() }
-        }
-        if out.len() > max_output_size || max_output_size - out.len() < rem {
-            fail .OutputLimitExceeded { size: out.len() + rem, limit: max_output_size }
-        }
-        out.push_bytes(st.literals_buf.view_range(lit_pos, lit_total))
-    }
+    st.rep0 = rep0
+    st.rep1 = rep1
+    st.rep2 = rep2
 }
 
 /// Core multi-frame Zstandard decoder writing into `out` and returning total bytes appended.
+@overflow(wrap)
 priv fn decode_stream_internal(
     data: [u8],
     dict_opt: Option<view Dictionary>,
@@ -772,18 +807,23 @@ priv fn decode_stream_internal(
                     }
                     let block_raw: [u8] = data[pos..pos + bsz]
                     pos += bsz
-                    let lit_used: u64 = decode_literals_section(block_raw, max_block_len, mut st)?
+                    let (lit_used, is_raw_lits, raw_ls, raw_le) = decode_literals_section(block_raw, max_block_len, mut st)?
                     let seq_raw: [u8] = block_raw[lit_used..bsz]
+                    let raw_lits_slice: [u8] = if is_raw_lits {
+                        block_raw[raw_ls..raw_le]
+                    } else {
+                        empty_dict
+                    }
                     if has_dict {
                         if dict_opt is .Some(d) {
                             decode_and_execute_sequences(
-                                seq_raw, max_block_len, frame_start, hdr.window_size,
+                                seq_raw, raw_lits_slice, is_raw_lits, max_block_len, frame_start, hdr.window_size,
                                 d.content.view_of(), max_abs_out, mut st, mut out,
                             )?
                         }
                     } else {
                         decode_and_execute_sequences(
-                            seq_raw, max_block_len, frame_start, hdr.window_size,
+                            seq_raw, raw_lits_slice, is_raw_lits, max_block_len, frame_start, hdr.window_size,
                             empty_dict, max_abs_out, mut st, mut out,
                         )?
                     }

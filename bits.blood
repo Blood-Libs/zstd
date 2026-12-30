@@ -1,46 +1,36 @@
 /// High-performance bit and little-endian integer readers/writers for Zstandard.
-/// Includes a forward LSB-first bit reader (FSE table headers), a `u64`-reservoir reverse
+/// Uses Blood intrinsic unaligned word loads (`std.bytes.load_u{16,24,32,64}_le`),
+/// a forward LSB-first bit reader (FSE table headers), a `u64`-reservoir reverse
 /// bitstream reader (Huffman literals and FSE sequences), and a buffered LSB-first bit writer.
 namespace zstd
 
 /// Read a 16-bit little-endian integer at `data[pos..pos + 2]`.
 @inline(always)
 priv fn read_u16_le(data: [u8], pos: u64) -> u16 {
-    (data[pos].to_u16()) | (data[pos + 1u64].to_u16() << 8u16)
+    std.bytes.load_u16_le(data, pos)
 }
 
 /// Read a 24-bit little-endian integer at `data[pos..pos + 3]`.
 @inline(always)
 priv fn read_u24_le(data: [u8], pos: u64) -> u32 {
-    data[pos].to_u32()
-        | (data[pos + 1u64].to_u32() << 8u32)
-        | (data[pos + 2u64].to_u32() << 16u32)
+    std.bytes.load_u24_le(data, pos)
 }
 
 /// Read a 32-bit little-endian integer at `data[pos..pos + 4]`.
 @inline(always)
 priv fn read_u32_le(data: [u8], pos: u64) -> u32 {
-    data[pos].to_u32()
-        | (data[pos + 1u64].to_u32() << 8u32)
-        | (data[pos + 2u64].to_u32() << 16u32)
-        | (data[pos + 3u64].to_u32() << 24u32)
+    std.bytes.load_u32_le(data, pos)
 }
 
 /// Read a 64-bit little-endian integer at `data[pos..pos + 8]`.
 @inline(always)
 priv fn read_u64_le(data: [u8], pos: u64) -> u64 {
-    data[pos].to_u64()
-        | (data[pos + 1u64].to_u64() << 8u64)
-        | (data[pos + 2u64].to_u64() << 16u64)
-        | (data[pos + 3u64].to_u64() << 24u64)
-        | (data[pos + 4u64].to_u64() << 32u64)
-        | (data[pos + 5u64].to_u64() << 40u64)
-        | (data[pos + 6u64].to_u64() << 48u64)
-        | (data[pos + 7u64].to_u64() << 56u64)
+    std.bytes.load_u64_le(data, pos)
 }
 
 /// Number of bits required to represent positive `x` (`floor(log2(x)) + 1`), or `0` for `x == 0`.
 @inline(always)
+@overflow(wrap)
 priv fn highest_bit_u32(x: u32) -> u32 {
     if x == 0u32 {
         0u32
@@ -51,6 +41,7 @@ priv fn highest_bit_u32(x: u32) -> u32 {
 
 /// Floor of `log2(x)` for positive `x` (`0` for `x <= 1`).
 @inline(always)
+@overflow(wrap)
 priv fn ilog2_u32(x: u32) -> u32 {
     if x <= 1u32 {
         0u32
@@ -61,6 +52,7 @@ priv fn ilog2_u32(x: u32) -> u32 {
 
 /// Floor of `log2(x)` for positive `x` (`0` for `x <= 1`).
 @inline(always)
+@overflow(wrap)
 priv fn ilog2_u64(x: u64) -> u64 {
     if x <= 1u64 {
         0u64
@@ -76,17 +68,20 @@ priv struct ForwardBitReader {
     priv bit_len: u64,
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn fbr_new(src: [u8]) -> ForwardBitReader {
-    ForwardBitReader { bit_pos: 0u64, bit_len: src.len() * 8u64 }
+    ForwardBitReader { bit_pos: 0u64, bit_len: src.len() << 3u64 }
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn fbr_bytes_consumed(r: ForwardBitReader) -> u64 {
     (r.bit_pos + 7u64) >> 3u64
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn fbr_return_bits(mut r: ForwardBitReader, n: u64) {
     if n <= r.bit_pos {
         r.bit_pos -= n
@@ -95,24 +90,16 @@ priv fn fbr_return_bits(mut r: ForwardBitReader, n: u64) {
     }
 }
 
-/// Read `n` bits (`0..=32`) LSB-first from `src`.
-@inline
-priv fn fbr_read_bits(mut r: ForwardBitReader, src: [u8], n: u64) -> u32 fails { ZstdError } {
-    if n == 0u64 {
-        return 0u32
-    }
-    if n > 32u64 {
-        fail .InvalidFseTable
-    }
-    if r.bit_pos > r.bit_len || r.bit_len - r.bit_pos < n {
-        fail .UnexpectedEof
-    }
+/// Cold tail reader for `fbr_read_bits` within the final 7 bytes of `src`.
+@cold
+@overflow(wrap)
+priv fn fbr_read_bits_slow(mut r: ForwardBitReader, src: [u8], n: u64) -> u32 {
     let byte_idx: u64 = r.bit_pos >> 3u64
     let bit_off: u64 = r.bit_pos & 7u64
+    let mask: u64 = (1u64 << n) - 1u64
     let avail: u64 = 8u64 - bit_off
     let acc: u64 = (src[byte_idx] >> bit_off.to_u8()).to_u64()
     if avail >= n {
-        let mask: u64 = (1u64 << n) - 1u64
         r.bit_pos += n
         return (acc & mask).to_u32()
     }
@@ -124,14 +111,39 @@ priv fn fbr_read_bits(mut r: ForwardBitReader, src: [u8], n: u64) -> u32 fails {
         shift += 8u64
         idx += 1u64
     }
-    let mask: u64 = (1u64 << n) - 1u64
     r.bit_pos += n
     (acc & mask).to_u32()
+}
+
+/// Read `n` bits (`0..=32`) LSB-first from `src`.
+@inline(always)
+@overflow(wrap)
+priv fn fbr_read_bits(mut r: ForwardBitReader, src: [u8], n: u64) -> u32 fails { ZstdError } {
+    if n == 0u64 {
+        return 0u32
+    }
+    if n > 32u64 {
+        fail .InvalidFseTable
+    }
+    if r.bit_pos > r.bit_len || r.bit_len - r.bit_pos < n {
+        fail .UnexpectedEof
+    }
+    let byte_idx: u64 = r.bit_pos >> 3u64
+    let slen: u64 = src.len()
+    if slen >= 8u64 && byte_idx <= slen - 8u64 {
+        let bit_off: u64 = r.bit_pos & 7u64
+        let mask: u64 = (1u64 << n) - 1u64
+        let w: u64 = std.bytes.load_u64_le(src, byte_idx)
+        r.bit_pos += n
+        return ((w >> bit_off) & mask).to_u32()
+    }
+    fbr_read_bits_slow(mut r, src, n)
 }
 
 /// Read up to `n` bits (`1..=32`) LSB-first, zero-padding past the end of `src` if fewer than `n`
 /// bits remain (used by FSE variable-length probability decoding when a short code ends on a byte edge).
 @inline
+@overflow(wrap)
 priv fn fbr_read_bits_padded(mut r: ForwardBitReader, src: [u8], n: u64) -> (u32, u64) fails { ZstdError } {
     if n == 0u64 {
         return (0u32, 0u64)
@@ -159,7 +171,7 @@ priv struct ReverseBitReader {
     priv container: u64,
 }
 
-@inline
+@inline(always)
 priv fn rbr_new(src: [u8]) -> ReverseBitReader {
     ReverseBitReader {
         index: src.len(),
@@ -171,44 +183,29 @@ priv fn rbr_new(src: [u8]) -> ReverseBitReader {
 
 /// Exact signed number of unread bits remaining in the stream (negative once zero-padded past bit 0).
 @inline(always)
+@overflow(wrap)
 priv fn rbr_bits_remaining(r: ReverseBitReader) -> i64 {
-    (r.index * 8u64).to_i64() + (64u64 - r.bits_consumed.to_u64()).to_i64() - r.extra_bits.to_i64()
+    ((r.index << 3u64) + (64u64 - r.bits_consumed.to_u64())).to_i64() - r.extra_bits.to_i64()
 }
 
-/// Fast-path refill when at least `bits_consumed / 8` unread bytes remain in `src`.
-@inline(always)
-priv fn rbr_refill_fast(mut r: ReverseBitReader, src: [u8]) {
-    let bytes_consumed: u64 = (r.bits_consumed >> 3u8).to_u64()
-    r.index -= bytes_consumed
-    r.bits_consumed = r.bits_consumed & 7u8
-    r.container = read_u64_le(src, r.index)
-}
-
-/// Refill the 64-bit reservoir so at least 56 bits are available to peek/consume.
-@inline
-priv fn rbr_refill(mut r: ReverseBitReader, src: [u8]) {
-    let bytes_consumed: u64 = (r.bits_consumed >> 3u8).to_u64()
-    if bytes_consumed == 0u64 {
-        return
-    }
-    if r.index >= bytes_consumed {
-        rbr_refill_fast(mut r, src)
-        return
-    }
+/// Cold boundary refill path when fewer than `bits_consumed / 8` unread bytes remain in `src`.
+@cold
+@overflow(wrap)
+priv fn rbr_refill_slow(mut r: ReverseBitReader, src: [u8]) {
     if r.index > 0u64 {
         let slen: u64 = src.len()
         if slen >= 8u64 {
-            r.container = read_u64_le(src, 0u64)
+            r.container = std.bytes.load_u64_le(src, 0u64)
         } else {
             let acc: u64 = 0u64
             let i: u64 = 0u64
             while i < slen {
-                acc = acc | (src[i].to_u64() << (i * 8u64))
+                acc = acc | (src[i].to_u64() << (i << 3u64))
                 i += 1u64
             }
             r.container = acc
         }
-        let drop_bits: u8 = (r.index * 8u64).to_u8()
+        let drop_bits: u8 = (r.index << 3u64).to_u8()
         r.bits_consumed -= drop_bits
         r.index = 0u64
         if r.bits_consumed > 0u8 && r.bits_consumed < 64u8 {
@@ -229,19 +226,37 @@ priv fn rbr_refill(mut r: ReverseBitReader, src: [u8]) {
     }
 }
 
+/// Refill the 64-bit reservoir so at least 56 bits are available to peek/consume.
+@inline(always)
+@overflow(wrap)
+priv fn rbr_refill(mut r: ReverseBitReader, src: [u8]) {
+    let bytes_consumed: u64 = (r.bits_consumed >> 3u8).to_u64()
+    if bytes_consumed == 0u64 {
+        return
+    }
+    if r.index >= bytes_consumed {
+        r.index -= bytes_consumed
+        r.bits_consumed = r.bits_consumed & 7u8
+        r.container = std.bytes.load_u64_le(src, r.index)
+        return
+    }
+    rbr_refill_slow(mut r, src)
+}
+
 /// Peek the next `n` bits (`0..=56`) assuming `bits_consumed + n <= 64`.
 @inline(always)
+@overflow(wrap)
 priv fn rbr_peek_bits(r: ReverseBitReader, n: u8) -> u64 {
     if n == 0u8 {
         return 0u64
     }
-    let mask: u64 = (1u64 << n.to_u64()) - 1u64
-    let shift: u64 = 64u64 - r.bits_consumed.to_u64() - n.to_u64()
-    (r.container >> shift) & mask
+    let nu: u64 = n.to_u64()
+    (r.container << r.bits_consumed.to_u64()) >> (64u64 - nu)
 }
 
 /// Read `n` bits (`0..=56`), refilling automatically if needed.
 @inline(always)
+@overflow(wrap)
 priv fn rbr_get_bits(mut r: ReverseBitReader, src: [u8], n: u8) -> u64 {
     if n == 0u8 {
         return 0u64
@@ -249,7 +264,8 @@ priv fn rbr_get_bits(mut r: ReverseBitReader, src: [u8], n: u8) -> u64 {
     if r.bits_consumed + n > 64u8 {
         rbr_refill(mut r, src)
     }
-    let v: u64 = rbr_peek_bits(r, n)
+    let nu: u64 = n.to_u64()
+    let v: u64 = (r.container << r.bits_consumed.to_u64()) >> (64u64 - nu)
     r.bits_consumed += n
     v
 }
@@ -257,6 +273,7 @@ priv fn rbr_get_bits(mut r: ReverseBitReader, src: [u8], n: u8) -> u64 {
 /// Read three bitfields `(n1, n2, n3)` in order from the reverse stream in a single reservoir fetch
 /// when `n1 + n2 + n3 <= 56`.
 @inline(always)
+@overflow(wrap)
 priv fn rbr_get_bits_triple(
     mut r: ReverseBitReader,
     src: [u8],
@@ -272,10 +289,15 @@ priv fn rbr_get_bits_triple(
         if r.bits_consumed + sum > 64u8 {
             rbr_refill(mut r, src)
         }
-        let all: u64 = r.container >> (64u64 - r.bits_consumed.to_u64() - sum.to_u64())
-        let v1: u64 = if n1 == 0u8 { 0u64 } else { (all >> (n2 + n3).to_u64()) & ((1u64 << n1.to_u64()) - 1u64) }
-        let v2: u64 = if n2 == 0u8 { 0u64 } else { (all >> n3.to_u64()) & ((1u64 << n2.to_u64()) - 1u64) }
-        let v3: u64 = if n3 == 0u8 { 0u64 } else { all & ((1u64 << n3.to_u64()) - 1u64) }
+        let w: u64 = r.container << r.bits_consumed.to_u64()
+        let nu1: u64 = n1.to_u64()
+        let nu2: u64 = n2.to_u64()
+        let nu3: u64 = n3.to_u64()
+        let v1: u64 = (w >> 1u64) >> (63u64 - nu1)
+        let w2: u64 = w << nu1
+        let v2: u64 = (w2 >> 1u64) >> (63u64 - nu2)
+        let w3: u64 = w2 << nu2
+        let v3: u64 = (w3 >> 1u64) >> (63u64 - nu3)
         r.bits_consumed += sum
         return (v1, v2, v3)
     }
@@ -289,6 +311,7 @@ priv fn rbr_get_bits_triple(
 /// bitstream (which occupies the high bits of the final byte). Fails if `src` is empty or the
 /// last byte is `0x00`.
 @inline
+@overflow(wrap)
 priv fn rbr_skip_sentinel(mut r: ReverseBitReader, src: [u8]) -> () fails { ZstdError } {
     if src.is_empty() {
         fail .UnexpectedEof
@@ -297,9 +320,42 @@ priv fn rbr_skip_sentinel(mut r: ReverseBitReader, src: [u8]) -> () fails { Zstd
     if last == 0u8 {
         fail .CorruptSequencesStream
     }
-    let lz: u8 = last.leading_zeros()
-    let skip: u8 = lz + 1u8
+    let skip: u8 = last.leading_zeros() + 1u8
     let _ = rbr_get_bits(mut r, src, skip)
+}
+
+/// Compute initial unread bit count (`bit_end`) after validating and skipping the terminating `1`
+/// sentinel bit of an RFC 8878 reverse bitstream.
+@inline(always)
+@overflow(wrap)
+priv fn rev_stream_init_bit_end(src: [u8]) -> u64 fails { ZstdError } {
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        fail .UnexpectedEof
+    }
+    let last: u8 = src[slen - 1u64]
+    if last == 0u8 {
+        fail .CorruptSequencesStream
+    }
+    let skip: u64 = (last.leading_zeros() + 1u8).to_u64()
+    (slen << 3u64) - skip
+}
+
+/// Load the low `min(8, src.len())` bytes of `src` as a zero-extended little-endian `u64`.
+@inline(always)
+@overflow(wrap)
+priv fn load_tail_u64_le(src: [u8]) -> u64 {
+    let slen: u64 = src.len()
+    if slen >= 8u64 {
+        return std.bytes.load_u64_le(src, 0u64)
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slen {
+        acc = acc | (src[i].to_u64() << (i << 3u64))
+        i += 1u64
+    }
+    acc
 }
 
 /// Buffered LSB-first bit writer backed by `std.bytes.Bytes`.
@@ -319,33 +375,35 @@ priv fn bw_with_capacity(cap: u64) -> BitWriter {
 }
 
 /// Write the low `num_bits` (`0..=56`) of `val` into the LSB-first bitstream.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn bw_write_bits(mut w: BitWriter, val: u64, num_bits: u8) {
     if num_bits == 0u8 {
         return
     }
-    let masked: u64 = if num_bits >= 64u8 {
+    let nb: u64 = num_bits.to_u64()
+    let masked: u64 = if nb >= 64u64 {
         val
     } else {
-        val & ((1u64 << num_bits.to_u64()) - 1u64)
+        val & ((1u64 << nb) - 1u64)
     }
-    let cur: u8 = w.bits
-    if cur + num_bits < 64u8 {
-        w.acc = w.acc | (masked << cur.to_u64())
-        w.bits = cur + num_bits
+    let cur: u64 = w.bits.to_u64()
+    let next_bits: u64 = cur + nb
+    if next_bits < 64u64 {
+        w.acc = w.acc | (masked << cur)
+        w.bits = next_bits.to_u8()
         return
     }
-    let free: u8 = 64u8 - cur
-    let merged: u64 = if cur == 0u8 { masked } else { w.acc | (masked << cur.to_u64()) }
+    let free: u64 = 64u64 - cur
+    let merged: u64 = if cur == 0u64 { masked } else { w.acc | (masked << cur) }
     w.out.push_u64_le(merged)
-    let rem_bits: u8 = num_bits - free
-    let rem_val: u64 = if free >= 64u8 { 0u64 } else { masked >> free.to_u64() }
-    w.acc = rem_val
-    w.bits = rem_bits
+    w.acc = if free >= 64u64 { 0u64 } else { masked >> free }
+    w.bits = (nb - free).to_u8()
 }
 
 /// Flush all full bytes currently sitting in `acc` into `out`.
 @inline
+@overflow(wrap)
 priv fn bw_flush_bytes(mut w: BitWriter) {
     while w.bits >= 8u8 {
         w.out.push_byte((w.acc & 0xFFu64).to_u8())
@@ -356,6 +414,7 @@ priv fn bw_flush_bytes(mut w: BitWriter) {
 
 /// Pad with zero bits up to the next byte boundary and flush all bytes.
 @inline
+@overflow(wrap)
 priv fn bw_align_zero(mut w: BitWriter) {
     bw_flush_bytes(mut w)
     if w.bits > 0u8 {

@@ -1,7 +1,7 @@
 /// High-performance RFC 8878 Zstandard encoder producing 100% standard `.zst` frames.
-/// Supports Raw, RLE, and Compressed blocks with LZ77 hash-chain matching, repeat-offset
-/// coding, Huffman-compressed (1-stream, 4-stream, Treeless) or Raw/RLE literals, optimal
-/// per-block RLE/Predefined/Repeat/Custom FSE sequence tables, dictionaries, and XXH64 checksums.
+/// Supports Raw, RLE, and Compressed blocks with fast LZ77 matching (`load_u32_le`/`load_u64_le` +
+/// XOR `trailing_zeros`), repeat-offset coding, O(k) Huff0 literals (1-stream, 4-stream, Treeless,
+/// RLE, Raw), O(1) branchless tANS FSE sequences with static predefined tables, dictionaries, and XXH64 checksums.
 namespace zstd
 
 /// Configuration options for Zstandard compression.
@@ -53,119 +53,159 @@ pub fn CompressOptions.uncompressed() -> CompressOptions {
     }
 }
 
-/// Encoded LZ77 sequence awaiting entropy coding.
-@derive(Copy, Eq, Show)
+/// Fast lookup table mapping Literal Lengths `0..=63` directly to RFC 8878 LL codes `0..=24`.
+priv const LL_CODE_LUT: [u8; 64] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 16u8, 17u8, 17u8, 18u8, 18u8, 19u8, 19u8,
+    20u8, 20u8, 20u8, 20u8, 21u8, 21u8, 21u8, 21u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+]
+
+/// Fast lookup table mapping `ml - 3` (`0..=127`) directly to RFC 8878 ML codes `0..=42`.
+priv const ML_CODE_LUT: [u8; 128] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+    24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    32u8, 32u8, 33u8, 33u8, 34u8, 34u8, 35u8, 35u8,
+    36u8, 36u8, 36u8, 36u8, 37u8, 37u8, 37u8, 37u8,
+    38u8, 38u8, 38u8, 38u8, 38u8, 38u8, 38u8, 38u8,
+    39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8,
+    40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8,
+    40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8,
+    41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8,
+    41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8,
+    42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8,
+    42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8,
+    42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8,
+    42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8,
+]
+
+/// Padded 64-entry extra-bit LUTs for bounds-check-free encoder sequence loops.
+priv const ENC_LL_NB: [u8; 64] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8,
+    4u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8,
+    13u8, 14u8, 15u8, 16u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+priv const ENC_ML_NB: [u8; 64] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8,
+    4u8, 4u8, 5u8, 7u8, 8u8, 9u8, 10u8, 11u8,
+    12u8, 13u8, 14u8, 15u8, 16u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// Compact 12-byte pre-encoded LZ77 sequence (avoids recomputing LL/ML/OF codes twice).
+@derive(Copy, Eq)
 priv struct EncSeq {
-    priv ll: u32,
-    priv ml: u32,
-    priv of_val: u32,
+    priv of_extra: u32,
+    priv ll_extra: u16,
+    priv ml_extra: u16,
+    priv ll_code: u8,
+    priv ml_code: u8,
+    priv of_code: u8,
+    priv _pad: u8,
 }
 
 /// Per-stream sequence table selection mode for the encoder.
+/// `Custom` caches its stack-allocated serialized header to avoid serializing or allocating twice.
 priv enum SeqEncChoice {
     Predefined,
     Rle(u8),
-    Custom(FseEncTable),
+    Custom(FseEncTable, FseHeaderBuf),
     Repeat,
 }
 
-/// Persistent encoder state across blocks within a single frame.
+/// Persistent encoder state across blocks within a single frame (zero allocations at creation).
+/// Previous table kind: `0` = none, `1` = predefined, `2` = RLE, `3` = custom.
 priv struct EncState {
     priv rep0: u32,
     priv rep1: u32,
     priv rep2: u32,
     priv last_huff: Option<HuffEncTable>,
-    priv predef_ll: FseEncTable,
-    priv predef_of: FseEncTable,
-    priv predef_ml: FseEncTable,
+    priv prev_ll_kind: u8,
+    priv prev_of_kind: u8,
+    priv prev_ml_kind: u8,
+    priv prev_ll_rle: u8,
+    priv prev_of_rle: u8,
+    priv prev_ml_rle: u8,
     priv prev_ll: Option<FseEncTable>,
     priv prev_of: Option<FseEncTable>,
     priv prev_ml: Option<FseEncTable>,
-    priv prev_ll_rle: Option<u8>,
-    priv prev_of_rle: Option<u8>,
-    priv prev_ml_rle: Option<u8>,
 }
 
-priv fn enc_state_new() -> EncState fails { ZstdError } {
+priv fn enc_state_new() -> EncState {
     EncState {
         rep0: 1u32,
         rep1: 4u32,
         rep2: 8u32,
         last_huff: .None,
-        predef_ll: predefined_ll_enc_table()?,
-        predef_of: predefined_of_enc_table()?,
-        predef_ml: predefined_ml_enc_table()?,
+        prev_ll_kind: 0u8,
+        prev_of_kind: 0u8,
+        prev_ml_kind: 0u8,
+        prev_ll_rle: 0u8,
+        prev_of_rle: 0u8,
+        prev_ml_rle: 0u8,
         prev_ll: .None,
         prev_of: .None,
         prev_ml: .None,
-        prev_ll_rle: .None,
-        prev_of_rle: .None,
-        prev_ml_rle: .None,
     }
 }
 
-/// Encode a Literal Length (`0..=131071`) into `(code, extra_bits, num_bits)`.
-@inline
-priv fn encode_ll(len: u32) -> (u8, u32, u8) {
-    if len < 16u32 {
-        (len.to_u8(), 0u32, 0u8)
-    } else if len < 24u32 {
-        let code: u32 = 16u32 + ((len - 16u32) >> 1u32)
-        (code.to_u8(), (len - 16u32) & 1u32, 1u8)
-    } else if len < 32u32 {
-        let code: u32 = 20u32 + ((len - 24u32) >> 2u32)
-        (code.to_u8(), (len - 24u32) & 3u32, 2u8)
-    } else if len < 48u32 {
-        let code: u32 = 22u32 + ((len - 32u32) >> 3u32)
-        (code.to_u8(), (len - 32u32) & 7u32, 3u8)
-    } else if len < 64u32 {
-        (24u8, len - 48u32, 4u8)
+/// Encode a Literal Length (`0..=131071`) into `(code, extra_bits)`.
+@inline(always)
+@overflow(wrap)
+priv fn encode_ll_fast(len: u32) -> (u8, u16) {
+    if len < 64u32 {
+        let code: u8 = LL_CODE_LUT[len.to_u64()]
+        (code, (len - LL_BASELINE[code.to_u64()]).to_u16())
     } else {
-        let lg: u32 = ilog2_u32(len)
-        let code: u32 = 19u32 + lg
-        let base: u32 = 1u32 << lg
-        (code.to_u8(), len - base, lg.to_u8())
+        let lg: u32 = 31u32 - len.leading_zeros()
+        let code: u8 = (19u32 + lg).to_u8()
+        (code, (len - (1u32 << lg)).to_u16())
     }
 }
 
-/// Encode a Match Length (`3..=131074`) into `(code, extra_bits, num_bits)`.
-@inline
-priv fn encode_ml(len: u32) -> (u8, u32, u8) {
+/// Encode a Match Length (`3..=131074`) into `(code, extra_bits)`.
+@inline(always)
+@overflow(wrap)
+priv fn encode_ml_fast(len: u32) -> (u8, u16) {
     let adj: u32 = len - 3u32
-    if adj < 32u32 {
-        (adj.to_u8(), 0u32, 0u8)
-    } else if adj < 40u32 {
-        let code: u32 = 32u32 + ((adj - 32u32) >> 1u32)
-        (code.to_u8(), (adj - 32u32) & 1u32, 1u8)
-    } else if adj < 48u32 {
-        let code: u32 = 36u32 + ((adj - 40u32) >> 2u32)
-        (code.to_u8(), (adj - 40u32) & 3u32, 2u8)
-    } else if adj < 64u32 {
-        let code: u32 = 38u32 + ((adj - 48u32) >> 3u32)
-        (code.to_u8(), (adj - 48u32) & 7u32, 3u8)
-    } else if adj < 96u32 {
-        let code: u32 = 40u32 + ((adj - 64u32) >> 4u32)
-        (code.to_u8(), (adj - 64u32) & 15u32, 4u8)
-    } else if adj < 128u32 {
-        (42u8, adj - 96u32, 5u8)
+    if adj < 128u32 {
+        let code: u8 = ML_CODE_LUT[adj.to_u64()]
+        (code, (len - ML_BASELINE[code.to_u64()]).to_u16())
     } else {
-        let lg: u32 = ilog2_u32(adj)
-        let code: u32 = 36u32 + lg
-        let base: u32 = 1u32 << lg
-        (code.to_u8(), adj - base, lg.to_u8())
+        let lg: u32 = 31u32 - adj.leading_zeros()
+        let code: u8 = (36u32 + lg).to_u8()
+        (code, (adj - (1u32 << lg)).to_u16())
     }
 }
 
-/// Encode an RFC 8878 offset value (`>= 1`) into `(of_code, extra_bits, num_bits)`.
-@inline
-priv fn encode_of(of_val: u32) -> (u8, u32, u8) {
-    let lg: u32 = ilog2_u32(of_val)
+/// Encode an RFC 8878 offset value (`>= 1`) into `(of_code, extra_bits)`.
+@inline(always)
+@overflow(wrap)
+priv fn encode_of_fast(of_val: u32) -> (u8, u32) {
+    let lg: u32 = 31u32 - of_val.leading_zeros()
     let mask: u32 = (1u32 << lg) - 1u32
-    (lg.to_u8(), of_val & mask, lg.to_u8())
+    (lg.to_u8(), of_val & mask)
 }
 
 /// Encode a raw offset using RFC 8878 §3.1.1.5 repeat-offset history, updating `(rep0, rep1, rep2)`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn encode_offset_with_history(
     mut rep0: u32,
     mut rep1: u32,
@@ -298,15 +338,23 @@ priv fn write_frame_header(
     }
 }
 
-/// Check if all bytes in `slice` are equal to `slice[0]`.
+/// Check if all bytes in `slice` are equal to `slice[0]` (8 bytes per iteration).
 @inline
+@overflow(wrap)
 priv fn is_uniform_bytes(slice: [u8]) -> bool {
     let n: u64 = slice.len()
     if n == 0u64 {
         return false
     }
     let first: u8 = slice[0u64]
-    let i: u64 = 1u64
+    let rep64: u64 = first.to_u64() * 0x0101_0101_0101_0101u64
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        if std.bytes.load_u64_le(slice, i) != rep64 {
+            return false
+        }
+        i += 8u64
+    }
     while i < n {
         if slice[i] != first {
             return false
@@ -319,26 +367,36 @@ priv fn is_uniform_bytes(slice: [u8]) -> bool {
 /// Fast 4-byte multiplicative hash for LZ77 match finding.
 @inline(always)
 @overflow(wrap)
-priv fn hash4_u32(v: u32, hash_bits: u32) -> u64 {
-    ((v * 2654435761u32) >> (32u32 - hash_bits)).to_u64()
+priv fn hash4_u32(v: u32, shift: u32) -> u64 {
+    ((v * 2654435761u32) >> shift).to_u64()
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn hash4(b0: u8, b1: u8, b2: u8, b3: u8, hash_bits: u32) -> u64 {
+priv fn hash4(b0: u8, b1: u8, b2: u8, b3: u8, shift: u32) -> u64 {
     let v: u32 = b0.to_u32()
         | (b1.to_u32() << 8u32)
         | (b2.to_u32() << 16u32)
         | (b3.to_u32() << 24u32)
-    hash4_u32(v, hash_bits)
+    hash4_u32(v, shift)
 }
 
-/// Fast match length measurement when both positions are inside `data` (8 bytes per iteration).
-@inline
-priv fn measure_match_nodict(data: [u8], s1: u64, s2: u64, limit: u64) -> u64 {
+/// Fast match length measurement when both positions are inside `data` (`s1 < s2 <= data.len()`).
+/// 8 bytes per iteration via `load_u64_le`, exact mismatch position via XOR + `trailing_zeros`.
+@inline(always)
+@overflow(wrap)
+priv fn measure_match_nodict(data: [u8], s1: u64, s2: u64) -> u64 {
+    let lim: u64 = data.len()
+    if s1 >= s2 || s2 >= lim {
+        return 0u64
+    }
     let mlen: u64 = 0u64
-    let max_len: u64 = limit - s2
-    while mlen + 8u64 <= max_len && read_u64_le(data, s1 + mlen) == read_u64_le(data, s2 + mlen) {
+    let max_len: u64 = lim - s2
+    while mlen + 8u64 <= max_len {
+        let diff: u64 = std.bytes.load_u64_le(data, s1 + mlen) ^ std.bytes.load_u64_le(data, s2 + mlen)
+        if diff != 0u64 {
+            return mlen + (diff.trailing_zeros() >> 3u64)
+        }
         mlen += 8u64
     }
     while mlen < max_len && data[s1 + mlen] == data[s2 + mlen] {
@@ -349,6 +407,7 @@ priv fn measure_match_nodict(data: [u8], s1: u64, s2: u64, limit: u64) -> u64 {
 
 /// Read byte at virtual position `vpos` across `dict_content || data`.
 @inline(always)
+@overflow(wrap)
 priv fn vbyte(dict: [u8], data: [u8], vpos: u64) -> u8 {
     let dlen: u64 = dict.len()
     if vpos < dlen {
@@ -360,10 +419,11 @@ priv fn vbyte(dict: [u8], data: [u8], vpos: u64) -> u8 {
 
 /// Measure match length starting at virtual positions `cand` and `cur` up to `vend`.
 @inline
+@overflow(wrap)
 priv fn measure_match(dict: [u8], data: [u8], cand: u64, cur: u64, vend: u64) -> u64 {
     let dlen: u64 = dict.len()
     if cand >= dlen {
-        return measure_match_nodict(data, cand - dlen, cur - dlen, vend - dlen)
+        return measure_match_nodict(data[0u64..vend - dlen], cand - dlen, cur - dlen)
     }
     let mlen: u64 = 0u64
     let max_len: u64 = vend - cur
@@ -374,58 +434,77 @@ priv fn measure_match(dict: [u8], data: [u8], cand: u64, cur: u64, vend: u64) ->
 }
 
 /// Dedicated zero-dictionary fast LZ77 matcher for levels `1..=2`.
-/// Avoids virtual-position arithmetic, chain table lookups, and redundant repeat-offset scans.
+/// Slices `blk = data[0..blk_end]` and uses fixed 4096-slot hash (`>> 20`) + padded count tables
+/// so BIR proves away inner-loop bounds checks.
+@overflow(wrap)
 priv fn find_block_matches_fast_nodict(
     data: [u8],
     blk_start: u64,
     blk_end: u64,
     window_size: u64,
     level: u8,
-    mut head: Vec<u32>,
-    hash_bits: u32,
+    mut htab: [u32; 4096],
     mut rep0: u32,
     mut rep1: u32,
     mut rep2: u32,
     mut literals: std.bytes.Bytes,
     mut sequences: Vec<EncSeq>,
+    mut ll_counts: [u32; 64],
+    mut of_counts: [u32; 32],
+    mut ml_counts: [u32; 64],
 ) {
+    if blk_end > data.len() {
+        return
+    }
+    let src: [u8] = data[0u64..blk_end]
+
     let anchor: u64 = blk_start
     let pos: u64 = blk_start
     let misses: u64 = 0u64
-    let insert_limit: u64 = if level <= 1u8 { 1u64 } else { 2u64 }
+    let fast_l1: bool = level <= 1u8
+    let slen: u64 = src.len()
+    if slen < 4u64 {
+        if anchor < slen {
+            literals.push_bytes(src[anchor..slen])
+        }
+        return
+    }
+    let limit4: u64 = slen - 4u64
 
-    while pos + 4u64 <= blk_end {
+    while pos <= limit4 {
         let max_off: u64 = if pos <= window_size { pos } else { window_size }
         let ll_here: u32 = (pos - anchor).to_u32()
 
-        let v32: u32 = read_u32_le(data, pos)
-        let h: u64 = hash4_u32(v32, hash_bits)
-        let cand_stored: u32 = head[h]
-        head[h] = (pos + 1u64).to_u32()
+        let v32: u32 = std.bytes.load_u32_le(src, pos)
+        let h: u64 = ((v32 * 2654435761u32) >> 20u32).to_u64() & 4095u64
+        let cand_stored: u32 = htab[h]
+        htab[h] = (pos + 1u64).to_u32()
 
         let best_len: u64 = 0u64
         let best_off: u64 = 0u64
 
-        // 1. Cheap inline 3-byte probe on primary repeat offset before measuring full match.
+        // 1. Single-word 3/4-byte probe on primary repeat offset.
         let r0_cand: u64 = if ll_here > 0u32 { rep0.to_u64() } else { rep1.to_u64() }
-        if r0_cand > 0u64 && r0_cand <= max_off {
+        if r0_cand > 0u64 && r0_cand <= max_off && r0_cand <= pos {
             let rpos: u64 = pos - r0_cand
-            if data[rpos] == (v32 & 0xFFu32).to_u8()
-                && data[rpos + 1u64] == ((v32 >> 8u32) & 0xFFu32).to_u8()
-                && data[rpos + 2u64] == ((v32 >> 16u32) & 0xFFu32).to_u8()
-            {
-                best_len = 3u64 + measure_match_nodict(data, rpos + 3u64, pos + 3u64, blk_end)
+            let r32: u32 = std.bytes.load_u32_le(src, rpos)
+            if ((r32 ^ v32) & 0x00FF_FFFFu32) == 0u32 {
+                best_len = if r32 == v32 {
+                    4u64 + measure_match_nodict(src, rpos + 4u64, pos + 4u64)
+                } else {
+                    3u64
+                }
                 best_off = r0_cand
             }
         }
 
-        // 2. Single-slot hash lookup with 4-byte u32 compare.
-        if cand_stored != 0u32 {
+        // 2. Single-slot hash lookup with 4-byte u32 compare (skip if L1 already got a >=4B repeat hit).
+        if (!fast_l1 || best_len < 4u64) && cand_stored != 0u32 {
             let cpos: u64 = (cand_stored - 1u32).to_u64()
             if cpos < pos {
                 let off: u64 = pos - cpos
-                if off <= max_off && read_u32_le(data, cpos) == v32 {
-                    let m: u64 = 4u64 + measure_match_nodict(data, cpos + 4u64, pos + 4u64, blk_end)
+                if off <= max_off && std.bytes.load_u32_le(src, cpos) == v32 {
+                    let m: u64 = 4u64 + measure_match_nodict(src, cpos + 4u64, pos + 4u64)
                     if m > best_len && (best_len < 3u64 || m >= best_len + 1u64) {
                         best_len = m
                         best_off = off
@@ -438,7 +517,7 @@ priv fn find_block_matches_fast_nodict(
             misses = 0u64
             while pos > anchor && pos > best_off {
                 let prev_p: u64 = pos - 1u64
-                if best_off <= window_size && data[prev_p - best_off] == data[prev_p] {
+                if src[prev_p - best_off] == src[prev_p] {
                     pos = prev_p
                     best_len += 1u64
                 } else {
@@ -448,26 +527,40 @@ priv fn find_block_matches_fast_nodict(
 
             let ll: u32 = (pos - anchor).to_u32()
             if ll > 0u32 {
-                literals.push_bytes(data[anchor..pos])
+                literals.push_bytes(src[anchor..pos])
             }
             let of_val: u32 = encode_offset_with_history(mut rep0, mut rep1, mut rep2, best_off.to_u32(), ll)
+            let (llc, ll_ex) = encode_ll_fast(ll)
+            let (mlc, ml_ex) = encode_ml_fast(best_len.to_u32())
+            let (ofc, of_ex) = encode_of_fast(of_val)
+            ll_counts[llc.to_u64() & 63u64] += 1u32
+            ml_counts[mlc.to_u64() & 63u64] += 1u32
+            of_counts[ofc.to_u64() & 31u64] += 1u32
             sequences.push(EncSeq {
-                ll,
-                ml: best_len.to_u32(),
-                of_val,
+                of_extra: of_ex,
+                ll_extra: ll_ex,
+                ml_extra: ml_ex,
+                ll_code: llc,
+                ml_code: mlc,
+                of_code: ofc,
+                _pad: 0u8,
             })
 
-            let ip: u64 = pos + 1u64
             let iend: u64 = pos + best_len
-            let inserted: u64 = 0u64
-            while ip + 4u64 <= blk_end && ip < iend && inserted < insert_limit {
-                let ih: u64 = hash4_u32(read_u32_le(data, ip), hash_bits)
-                head[ih] = (ip + 1u64).to_u32()
-                ip += 1u64
-                inserted += 1u64
+            let ip1: u64 = pos + 1u64
+            if ip1 < iend && ip1 <= limit4 {
+                let ih1: u64 = ((std.bytes.load_u32_le(src, ip1) * 2654435761u32) >> 20u32).to_u64() & 4095u64
+                htab[ih1] = (ip1 + 1u64).to_u32()
+                if !fast_l1 {
+                    let ip2: u64 = pos + 2u64
+                    if ip2 < iend && ip2 <= limit4 {
+                        let ih2: u64 = ((std.bytes.load_u32_le(src, ip2) * 2654435761u32) >> 20u32).to_u64() & 4095u64
+                        htab[ih2] = (ip2 + 1u64).to_u32()
+                    }
+                }
             }
 
-            pos += best_len
+            pos = iend
             anchor = pos
         } else {
             misses += 1u64
@@ -475,13 +568,14 @@ priv fn find_block_matches_fast_nodict(
         }
     }
 
-    if anchor < blk_end {
-        literals.push_bytes(data[anchor..blk_end])
+    if anchor < slen {
+        literals.push_bytes(src[anchor..slen])
     }
 }
 
-/// Find LZ77 matches for one block `data[blk_start..blk_end]`, emitting literals and sequences.
-/// Respects RFC 8878 window and dictionary reachability rules.
+/// Find LZ77 matches for one block `data[blk_start..blk_end]`, emitting literals, pre-encoded sequences,
+/// and sequence code counts. Respects RFC 8878 window and dictionary reachability rules.
+@overflow(wrap)
 priv fn find_block_matches(
     dict: [u8],
     data: [u8],
@@ -491,13 +585,16 @@ priv fn find_block_matches(
     level: u8,
     mut head: Vec<u32>,
     mut prev: Vec<u32>,
-    hash_bits: u32,
+    hash_shift: u32,
     chain_mask: u64,
     mut rep0: u32,
     mut rep1: u32,
     mut rep2: u32,
     mut literals: std.bytes.Bytes,
     mut sequences: Vec<EncSeq>,
+    mut ll_counts: [u32; 64],
+    mut of_counts: [u32; 32],
+    mut ml_counts: [u32; 64],
 ) {
     let dlen: u64 = dict.len()
     let vstart: u64 = dlen + blk_start
@@ -522,7 +619,6 @@ priv fn find_block_matches(
 
     while pos + 4u64 <= vend {
         let frame_pos: u64 = pos - dlen
-        // RFC 8878 §3.1.1.5: dictionary only reachable while frame_pos <= window_size.
         let max_off: u64 = if frame_pos <= window_size {
             frame_pos + dlen
         } else {
@@ -554,16 +650,18 @@ priv fn find_block_matches(
         }
 
         // 2. Hash-table / hash-chain lookup.
-        let b0: u8 = data[frame_pos]
-        let b1: u8 = data[frame_pos + 1u64]
-        let b2: u8 = data[frame_pos + 2u64]
-        let b3: u8 = data[frame_pos + 3u64]
-        let h: u64 = hash4(b0, b1, b2, b3, hash_bits)
+        let v32: u32 = std.bytes.load_u32_le(data, frame_pos)
+        let h: u64 = hash4_u32(v32, hash_shift)
         let cand_stored: u32 = head[h]
         head[h] = (pos + 1u64).to_u32()
         if use_chains {
             prev[pos & chain_mask] = cand_stored
         }
+
+        let b0: u8 = (v32 & 0xFFu32).to_u8()
+        let b1: u8 = ((v32 >> 8u32) & 0xFFu32).to_u8()
+        let b2: u8 = ((v32 >> 16u32) & 0xFFu32).to_u8()
+        let b3: u8 = (v32 >> 24u32).to_u8()
 
         let steps: u64 = 0u64
         let cur_cand: u32 = cand_stored
@@ -576,11 +674,15 @@ priv fn find_block_matches(
             if off > max_off {
                 break
             }
-            if vbyte(dict, data, cpos) == b0
-                && vbyte(dict, data, cpos + 1u64) == b1
-                && vbyte(dict, data, cpos + 2u64) == b2
-                && vbyte(dict, data, cpos + 3u64) == b3
-            {
+            let hit4: bool = if cpos >= dlen {
+                std.bytes.load_u32_le(data, cpos - dlen) == v32
+            } else {
+                vbyte(dict, data, cpos) == b0
+                    && vbyte(dict, data, cpos + 1u64) == b1
+                    && vbyte(dict, data, cpos + 2u64) == b2
+                    && vbyte(dict, data, cpos + 3u64) == b3
+            }
+            if hit4 {
                 let m: u64 = 4u64 + measure_match(dict, data, cpos + 4u64, pos + 4u64, vend)
                 if m > best_len && (best_len < 3u64 || m >= best_len + 1u64) {
                     best_len = m
@@ -605,7 +707,7 @@ priv fn find_block_matches(
         if use_lazy && best_len >= 4u64 && best_len < 32u64 && pos + 5u64 <= vend {
             let npos: u64 = pos + 1u64
             let nfp: u64 = npos - dlen
-            let nh: u64 = hash4(data[nfp], data[nfp + 1u64], data[nfp + 2u64], data[nfp + 3u64], hash_bits)
+            let nh: u64 = hash4_u32(std.bytes.load_u32_le(data, nfp), hash_shift)
             let ncand: u32 = head[nh]
             if ncand != 0u32 {
                 let ncpos: u64 = (ncand - 1u32).to_u64()
@@ -623,7 +725,6 @@ priv fn find_block_matches(
 
         if best_len >= 3u64 && (best_len >= 4u64 || best_off == r0_cand) {
             misses = 0u64
-            // Extend match backwards into pending literals when possible.
             while pos > anchor && pos > best_off {
                 let prev_v: u64 = pos - 1u64
                 let prev_cand: u64 = prev_v - best_off
@@ -644,20 +745,29 @@ priv fn find_block_matches(
                 literals.push_bytes(data[lit_start..lit_end])
             }
             let of_val: u32 = encode_offset_with_history(mut rep0, mut rep1, mut rep2, best_off.to_u32(), ll)
+            let (llc, ll_ex) = encode_ll_fast(ll)
+            let (mlc, ml_ex) = encode_ml_fast(best_len.to_u32())
+            let (ofc, of_ex) = encode_of_fast(of_val)
+            ll_counts[llc.to_u64()] += 1u32
+            ml_counts[mlc.to_u64()] += 1u32
+            of_counts[ofc.to_u64()] += 1u32
             sequences.push(EncSeq {
-                ll,
-                ml: best_len.to_u32(),
-                of_val,
+                of_extra: of_ex,
+                ll_extra: ll_ex,
+                ml_extra: ml_ex,
+                ll_code: llc,
+                ml_code: mlc,
+                of_code: ofc,
+                _pad: 0u8,
             })
 
-            // Index a bounded number of positions inside the matched span.
             let insert_limit: u64 = if use_chains { 16u64 } else { 2u64 }
             let ip: u64 = pos + 1u64
             let iend: u64 = pos + best_len
             let inserted: u64 = 0u64
             while ip + 4u64 <= vend && ip < iend && inserted < insert_limit {
                 let fp: u64 = ip - dlen
-                let ih: u64 = hash4(data[fp], data[fp + 1u64], data[fp + 2u64], data[fp + 3u64], hash_bits)
+                let ih: u64 = hash4_u32(std.bytes.load_u32_le(data, fp), hash_shift)
                 let old_h: u32 = head[ih]
                 head[ih] = (ip + 1u64).to_u32()
                 if use_chains {
@@ -667,7 +777,7 @@ priv fn find_block_matches(
                 inserted += 1u64
             }
 
-            pos += best_len
+            pos = iend
             anchor = pos
         } else {
             misses += 1u64
@@ -680,13 +790,13 @@ priv fn find_block_matches(
         }
     }
 
-    // Trailing literals after final match.
     if anchor < vend {
         literals.push_bytes(data[anchor - dlen..blk_end])
     }
 }
 
 /// Write a Raw literals section header + payload into `out` using the most compact header size.
+@overflow(wrap)
 priv fn write_raw_literals(literals: [u8], mut out: std.bytes.Bytes) {
     let n: u64 = literals.len()
     if n < 32u64 {
@@ -708,6 +818,7 @@ priv fn write_raw_literals(literals: [u8], mut out: std.bytes.Bytes) {
 }
 
 /// Write an RLE literals section header + single repeated byte into `out`.
+@overflow(wrap)
 priv fn write_rle_literals(byte_val: u8, n: u64, mut out: std.bytes.Bytes) {
     if n < 32u64 {
         out.push_byte(1u8 | (n << 3u64).to_u8())
@@ -728,6 +839,7 @@ priv fn write_rle_literals(byte_val: u8, n: u64, mut out: std.bytes.Bytes) {
 }
 
 /// Write a Compressed (2) or Treeless (3) literals section header into `out`.
+@overflow(wrap)
 priv fn write_huff_literals_header(
     is_treeless: bool,
     four_streams: bool,
@@ -758,11 +870,13 @@ priv fn write_huff_literals_header(
 }
 
 /// Encode the literals section choosing the smallest of RLE, Treeless Huffman, Compressed Huffman, and Raw.
-/// Returns `.Some(new_table)` if a new Huffman table was emitted and should be committed if the block is accepted.
+/// Reuses `scratch` to avoid per-block allocations.
+@overflow(wrap)
 priv fn encode_literals_section(
     literals: [u8],
     last_huff: Option<view HuffEncTable>,
     level: u8,
+    mut scratch: std.bytes.Bytes,
     mut out: std.bytes.Bytes,
 ) -> Option<HuffEncTable> {
     let n: u64 = literals.len()
@@ -782,9 +896,16 @@ priv fn encode_literals_section(
 
     let counts: [u32; 256] = [0u32; 256]
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let w4: u32 = std.bytes.load_u32_le(literals, i)
+        counts[(w4 & 0xFFu32).to_u64()] += 1u32
+        counts[((w4 >> 8u32) & 0xFFu32).to_u64()] += 1u32
+        counts[((w4 >> 16u32) & 0xFFu32).to_u64()] += 1u32
+        counts[(w4 >> 24u32).to_u64()] += 1u32
+        i += 4u64
+    }
     while i < n {
-        let s: u64 = literals[i].to_u64()
-        counts[s] += 1u32
+        counts[literals[i].to_u64()] += 1u32
         i += 1u64
     }
     let distinct: u64 = 0u64
@@ -827,21 +948,21 @@ priv fn encode_literals_section(
         }
     }
 
+    scratch.clear()
     let fresh_res = try {
         let tbl: HuffEncTable = build_huff_enc_from_counts(counts)?
-        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
-        huff_enc_write_header(tbl, mut body)?
+        huff_enc_write_header(tbl, mut scratch)?
         if four_streams {
-            huff_enc_4streams(tbl, literals, mut body)?
+            huff_enc_4streams(tbl, literals, mut scratch)?
         } else {
-            huff_enc_stream(tbl, literals, mut body)
+            huff_enc_stream(tbl, literals, mut scratch)
         }
-        (move tbl, move body)
+        move tbl
     }
 
-    if fresh_res is .Ok(pair) {
-        let (fresh_tbl, fresh_body) = move pair
-        if has_treeless && treeless_body.len() <= fresh_body.len() {
+    if fresh_res is .Ok(fresh_tbl) {
+        let fresh_len: u64 = scratch.len()
+        if has_treeless && treeless_body.len() <= fresh_len {
             best_treeless = true
         }
         if best_treeless {
@@ -852,12 +973,12 @@ priv fn encode_literals_section(
                 out.push_bytes(treeless_body.view_of())
                 return .None
             }
-        } else if fresh_body.len() + 5u64 < n {
+        } else if fresh_len + 5u64 < n {
             let hdr_ok = try {
-                write_huff_literals_header(false, four_streams, n, fresh_body.len(), mut out)?
+                write_huff_literals_header(false, four_streams, n, fresh_len, mut out)?
             }
             if hdr_ok is .Ok(_) {
-                out.push_bytes(fresh_body.view_of())
+                out.push_bytes(scratch.view_of())
                 return .Some(move fresh_tbl)
             }
         }
@@ -876,6 +997,7 @@ priv fn encode_literals_section(
 }
 
 /// Encode `num_sequences` per RFC 8878 §3.1.1.3.2.1 (with little-endian `u16` for `>= 0x8000`).
+@overflow(wrap)
 priv fn write_seq_count(num_seq: u64, mut out: std.bytes.Bytes) -> () fails { ZstdError } {
     if num_seq == 0u64 {
         out.push_byte(0u8)
@@ -896,45 +1018,47 @@ priv fn write_seq_count(num_seq: u64, mut out: std.bytes.Bytes) -> () fails { Zs
 }
 
 /// Choose the smallest valid sequence table mode (RLE, Predefined, Repeat, or Custom FSE).
+/// Uses static `const` predefined tables and caches serialized Custom headers.
+@overflow(wrap)
 priv fn choose_seq_mode(
     counts: [u32],
+    sym_limit: u64,
     num_seq: u64,
     max_log: u8,
     level: u8,
-    predef: FseEncTable,
+    predef_enc: [u64],
+    predef_log: u8,
+    prev_kind: u8,
+    prev_rle: u8,
     prev_tbl: Option<view FseEncTable>,
-    prev_rle: Option<u8>,
 ) -> SeqEncChoice fails { ZstdError } {
+    let active_counts: [u32] = counts[0u64..sym_limit]
     let distinct: u64 = 0u64
     let only_sym: u8 = 0u8
     let i: u64 = 0u64
-    while i < counts.len() {
-        if counts[i] > 0u32 {
+    while i < sym_limit {
+        if active_counts[i] > 0u32 {
             distinct += 1u64
             only_sym = i.to_u8()
         }
         i += 1u64
     }
     if distinct == 1u64 {
-        if prev_rle is .Some(ps) {
-            if ps == only_sym {
-                return .Repeat
-            }
+        if prev_kind == 2u8 && prev_rle == only_sym {
+            return .Repeat
         }
         return .Rle(only_sym)
     }
 
     let best_mode: u8 = 255u8
-    let best_cost: u64 = std.u64.MAX
-
-    if fse_enc_covers_counts(predef, counts) {
-        best_cost = fse_enc_estimate_bits(predef, counts)
+    let best_cost: u64 = fse_enc_estimate_bits_raw(predef_enc, predef_log, active_counts, sym_limit)
+    if best_cost < std.u64.MAX {
         best_mode = 0u8
     }
 
-    if prev_tbl is .Some(pt) {
-        if prev_rle.is_none() && fse_enc_covers_counts(pt, counts) {
-            let c: u64 = fse_enc_estimate_bits(pt, counts)
+    if prev_kind == 3u8 {
+        if prev_tbl is .Some(pt) {
+            let c: u64 = fse_enc_estimate_bits_raw(pt.sym_enc, pt.acc_log, active_counts, sym_limit)
             if c < best_cost {
                 best_cost = c
                 best_mode = 3u8
@@ -945,16 +1069,15 @@ priv fn choose_seq_mode(
     let custom_min_seq: u64 = if level <= 1u8 { 512u64 } else if level == 2u8 { 128u64 } else { 16u64 }
     if num_seq >= custom_min_seq || best_mode == 255u8 {
         let cust_res = try {
-            let cust: FseEncTable = build_fse_enc_from_counts(counts, max_log, false)?
-            let tmp_hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-            fse_enc_write_header(cust, mut tmp_hdr)
-            let cost: u64 = tmp_hdr.len() * 8u64 + fse_enc_estimate_bits(cust, counts)
-            (move cust, cost)
+            let cust: FseEncTable = build_fse_enc_from_counts(active_counts, max_log, false)?
+            let hdr_buf: FseHeaderBuf = fse_enc_write_header_buf(cust)
+            let cost: u64 = hdr_buf.len.to_u64() * 8u64 + fse_enc_estimate_bits_raw(cust.sym_enc, cust.acc_log, active_counts, sym_limit)
+            (move cust, move hdr_buf, cost)
         }
-        if cust_res is .Ok(pair) {
-            let (cust, cost) = move pair
+        if cust_res is .Ok(triple) {
+            let (cust, hdr_buf, cost) = move triple
             if cost < best_cost || best_mode == 255u8 {
-                return .Custom(move cust)
+                return .Custom(move cust, move hdr_buf)
             }
         }
     }
@@ -964,8 +1087,9 @@ priv fn choose_seq_mode(
     } else if best_mode == 3u8 {
         .Repeat
     } else {
-        let cust: FseEncTable = build_fse_enc_from_counts(counts, max_log, false)?
-        .Custom(move cust)
+        let cust: FseEncTable = build_fse_enc_from_counts(active_counts, max_log, false)?
+        let hdr_buf: FseHeaderBuf = fse_enc_write_header_buf(cust)
+        .Custom(move cust, move hdr_buf)
     }
 }
 
@@ -973,7 +1097,7 @@ priv fn seq_choice_mode_bits(c: SeqEncChoice) -> u8 {
     match c {
         .Predefined => 0u8,
         .Rle(_) => 1u8,
-        .Custom(_) => 2u8,
+        .Custom(_, _) => 2u8,
         .Repeat => 3u8,
     }
 }
@@ -982,40 +1106,60 @@ priv fn write_seq_choice_table(c: SeqEncChoice, mut out: std.bytes.Bytes) {
     match c {
         .Predefined => {}
         .Rle(sym) => out.push_byte(sym),
-        .Custom(tbl) => fse_enc_write_header(tbl, mut out),
+        .Custom(_, hdr) => out.push_bytes(hdr.data[0u64..hdr.len.to_u64()]),
         .Repeat => {}
     }
 }
 
-/// Helper to resolve the active `FseEncTable` for a non-RLE `SeqEncChoice`.
-priv fn seq_choice_is_rle(c: SeqEncChoice, prev_rle: Option<u8>) -> bool {
+priv fn seq_choice_is_rle(c: SeqEncChoice, prev_kind: u8) -> bool {
     match c {
         .Rle(_) => true,
-        .Repeat => prev_rle.is_some(),
+        .Repeat => prev_kind == 2u8,
         _ => false,
     }
 }
 
-priv fn seq_choice_table(
+priv fn seq_choice_custom_table(
     c: SeqEncChoice,
-    predef: FseEncTable,
+    prev_kind: u8,
     prev: Option<view FseEncTable>,
-) -> view FseEncTable from { c, predef, prev } {
+) -> Option<view FseEncTable> from { c, prev } {
     match c {
-        .Predefined => predef,
-        .Custom(tbl) => tbl,
-        .Repeat => match prev {
-            .Some(pt) => pt,
-            .None => predef,
-        },
-        .Rle(_) => predef,
+        .Custom(tbl, _) => .Some(tbl),
+        .Repeat => if prev_kind == 3u8 { prev } else { .None },
+        _ => .None,
     }
 }
 
-/// Encode the sequences section into `out`, returning the chosen table modes so the caller can
-/// commit them to `EncState` only if the compressed block beats raw storage.
+priv fn seq_choice_log(
+    c: SeqEncChoice,
+    predef_log: u8,
+    prev_kind: u8,
+    prev: Option<view FseEncTable>,
+) -> u8 {
+    match c {
+        .Predefined => predef_log,
+        .Custom(tbl, _) => tbl.acc_log,
+        .Repeat => if prev_kind == 3u8 {
+            match prev {
+                .Some(pt) => pt.acc_log,
+                .None => predef_log,
+            }
+        } else {
+            predef_log
+        },
+        .Rle(_) => predef_log,
+    }
+}
+
+/// Encode the sequences section directly into `out` (zero intermediate `BitWriter` allocation,
+/// O(1) branchless tANS state transitions, register-resident bit accumulator).
+@overflow(wrap)
 priv fn encode_sequences_section(
     sequences: [EncSeq],
+    ll_counts: [u32; 64],
+    of_counts: [u32; 32],
+    ml_counts: [u32; 64],
     st: EncState,
     level: u8,
     mut out: std.bytes.Bytes,
@@ -1026,29 +1170,19 @@ priv fn encode_sequences_section(
         return (.Predefined, .Predefined, .Predefined)
     }
 
-    let ll_counts: [u32; 36] = [0u32; 36]
-    let of_counts: [u32; 32] = [0u32; 32]
-    let ml_counts: [u32; 53] = [0u32; 53]
-
-    let i: u64 = 0u64
-    while i < n {
-        let s: EncSeq = sequences[i]
-        let (llc, _, _) = encode_ll(s.ll)
-        let (ofc, _, _) = encode_of(s.of_val)
-        let (mlc, _, _) = encode_ml(s.ml)
-        ll_counts[llc.to_u64()] += 1u32
-        of_counts[ofc.to_u64()] += 1u32
-        ml_counts[mlc.to_u64()] += 1u32
-        i += 1u64
-    }
-
     let prev_ll_v: Option<view FseEncTable> = match st.prev_ll { .Some(t) => .Some(t), .None => .None }
     let prev_of_v: Option<view FseEncTable> = match st.prev_of { .Some(t) => .Some(t), .None => .None }
     let prev_ml_v: Option<view FseEncTable> = match st.prev_ml { .Some(t) => .Some(t), .None => .None }
 
-    let ll_c: SeqEncChoice = choose_seq_mode(ll_counts, n, LL_MAX_LOG, level, st.predef_ll, prev_ll_v, st.prev_ll_rle)?
-    let of_c: SeqEncChoice = choose_seq_mode(of_counts, n, OF_MAX_LOG, level, st.predef_of, prev_of_v, st.prev_of_rle)?
-    let ml_c: SeqEncChoice = choose_seq_mode(ml_counts, n, ML_MAX_LOG, level, st.predef_ml, prev_ml_v, st.prev_ml_rle)?
+    let ll_c: SeqEncChoice = choose_seq_mode(
+        ll_counts, 36u64, n, LL_MAX_LOG, level, PREDEF_LL_ENC, LL_DEFAULT_LOG, st.prev_ll_kind, st.prev_ll_rle, prev_ll_v,
+    )?
+    let of_c: SeqEncChoice = choose_seq_mode(
+        of_counts, 32u64, n, OF_MAX_LOG, level, PREDEF_OF_ENC, OF_DEFAULT_LOG, st.prev_of_kind, st.prev_of_rle, prev_of_v,
+    )?
+    let ml_c: SeqEncChoice = choose_seq_mode(
+        ml_counts, 53u64, n, ML_MAX_LOG, level, PREDEF_ML_ENC, ML_DEFAULT_LOG, st.prev_ml_kind, st.prev_ml_rle, prev_ml_v,
+    )?
 
     let modes_byte: u8 = (seq_choice_mode_bits(ll_c) << 6u8)
         | (seq_choice_mode_bits(of_c) << 4u8)
@@ -1059,76 +1193,182 @@ priv fn encode_sequences_section(
     write_seq_choice_table(of_c, mut out)
     write_seq_choice_table(ml_c, mut out)
 
-    let ll_is_rle: bool = seq_choice_is_rle(ll_c, st.prev_ll_rle)
-    let of_is_rle: bool = seq_choice_is_rle(of_c, st.prev_of_rle)
-    let ml_is_rle: bool = seq_choice_is_rle(ml_c, st.prev_ml_rle)
+    let ll_is_rle: bool = seq_choice_is_rle(ll_c, st.prev_ll_kind)
+    let of_is_rle: bool = seq_choice_is_rle(of_c, st.prev_of_kind)
+    let ml_is_rle: bool = seq_choice_is_rle(ml_c, st.prev_ml_kind)
 
-    let ll_tbl: view FseEncTable = seq_choice_table(ll_c, st.predef_ll, prev_ll_v)
-    let of_tbl: view FseEncTable = seq_choice_table(of_c, st.predef_of, prev_of_v)
-    let ml_tbl: view FseEncTable = seq_choice_table(ml_c, st.predef_ml, prev_ml_v)
+    let ll_tbl_opt: Option<view FseEncTable> = seq_choice_custom_table(ll_c, st.prev_ll_kind, prev_ll_v)
+    let of_tbl_opt: Option<view FseEncTable> = seq_choice_custom_table(of_c, st.prev_of_kind, prev_of_v)
+    let ml_tbl_opt: Option<view FseEncTable> = seq_choice_custom_table(ml_c, st.prev_ml_kind, prev_ml_v)
 
-    let bw: BitWriter = bw_with_capacity(n * 4u64 + 16u64)
+    let ll_enc: [u64] = match ll_tbl_opt { .Some(t) => t.sym_enc, .None => PREDEF_LL_ENC }
+    let of_enc: [u64] = match of_tbl_opt { .Some(t) => t.sym_enc, .None => PREDEF_OF_ENC }
+    let ml_enc: [u64] = match ml_tbl_opt { .Some(t) => t.sym_enc, .None => PREDEF_ML_ENC }
+
+    let ll_st_tbl: [u16] = match ll_tbl_opt { .Some(t) => t.state_table, .None => PREDEF_LL_ST }
+    let of_st_tbl: [u16] = match of_tbl_opt { .Some(t) => t.state_table, .None => PREDEF_OF_ST }
+    let ml_st_tbl: [u16] = match ml_tbl_opt { .Some(t) => t.state_table, .None => PREDEF_ML_ST }
+
+    let ll_log: u64 = seq_choice_log(ll_c, LL_DEFAULT_LOG, st.prev_ll_kind, prev_ll_v).to_u64()
+    let of_log: u64 = seq_choice_log(of_c, OF_DEFAULT_LOG, st.prev_of_kind, prev_of_v).to_u64()
+    let ml_log: u64 = seq_choice_log(ml_c, ML_DEFAULT_LOG, st.prev_ml_kind, prev_ml_v).to_u64()
+
+    out.reserve(n * 4u64 + 32u64)
+    let acc: u64 = 0u64
+    let bits: u64 = 0u64
 
     // Encode backwards from last sequence to first.
     let last: EncSeq = sequences[n - 1u64]
-    let (l_llc, l_ll_add, l_ll_nb) = encode_ll(last.ll)
-    let (l_ofc, l_of_add, l_of_nb) = encode_of(last.of_val)
-    let (l_mlc, l_ml_add, l_ml_nb) = encode_ml(last.ml)
-
-    let ll_s: u16 = if ll_is_rle { 0u16 } else { fse_enc_start_state(ll_tbl, l_llc) }
-    let of_s: u16 = if of_is_rle { 0u16 } else { fse_enc_start_state(of_tbl, l_ofc) }
-    let ml_s: u16 = if ml_is_rle { 0u16 } else { fse_enc_start_state(ml_tbl, l_mlc) }
+    let ll_s: u32 = if ll_is_rle { 0u32 } else { fse_enc_start_raw(ll_enc, ll_st_tbl, last.ll_code) }
+    let of_s: u32 = if of_is_rle { 0u32 } else { fse_enc_start_raw(of_enc, of_st_tbl, last.of_code) }
+    let ml_s: u32 = if ml_is_rle { 0u32 } else { fse_enc_start_raw(ml_enc, ml_st_tbl, last.ml_code) }
 
     // Extra bits in reverse of decode order (OF, ML, LL) => LL, ML, OF.
-    bw_write_bits(mut bw, l_ll_add.to_u64(), l_ll_nb)
-    bw_write_bits(mut bw, l_ml_add.to_u64(), l_ml_nb)
-    bw_write_bits(mut bw, l_of_add.to_u64(), l_of_nb)
+    let l_ll_nb: u64 = ENC_LL_NB[last.ll_code.to_u64() & 63u64].to_u64()
+    let l_ml_nb: u64 = ENC_ML_NB[last.ml_code.to_u64() & 63u64].to_u64()
+    let l_of_nb: u64 = last.of_code.to_u64()
+    acc = acc | (last.ll_extra.to_u64() << bits)
+    bits += l_ll_nb
+    acc = acc | (last.ml_extra.to_u64() << bits)
+    bits += l_ml_nb
+    if bits >= 32u64 {
+        out.push_u32_le(acc.to_u32())
+        acc = acc >> 32u64
+        bits -= 32u64
+    }
+    acc = acc | (last.of_extra.to_u64() << bits)
+    bits += l_of_nb
+    if bits >= 32u64 {
+        out.push_u32_le(acc.to_u32())
+        acc = acc >> 32u64
+        bits -= 32u64
+    }
 
     let idx: u64 = n - 1u64
-    while idx > 0u64 {
-        idx -= 1u64
-        let sq: EncSeq = sequences[idx]
-        let (llc, ll_add, ll_nb) = encode_ll(sq.ll)
-        let (ofc, of_add, of_nb) = encode_of(sq.of_val)
-        let (mlc, ml_add, ml_nb) = encode_ml(sq.ml)
+    if !of_is_rle && !ml_is_rle && !ll_is_rle {
+        // Common branch-free fast loop: all 3 streams use FSE tables (invariant: bits < 32).
+        while idx > 0u64 {
+            idx -= 1u64
+            let sq: EncSeq = sequences[idx]
 
-        // State transitions in reverse of decode order (LL, ML, OF) => OF, ML, LL.
-        if !of_is_rle {
-            let ns: FseEncState = fse_enc_find_state(of_tbl, ofc, of_s)
-            bw_write_bits(mut bw, (of_s - ns.baseline).to_u64(), ns.num_bits)
-            of_s = ns.table_idx
-        }
-        if !ml_is_rle {
-            let ns: FseEncState = fse_enc_find_state(ml_tbl, mlc, ml_s)
-            bw_write_bits(mut bw, (ml_s - ns.baseline).to_u64(), ns.num_bits)
-            ml_s = ns.table_idx
-        }
-        if !ll_is_rle {
-            let ns: FseEncState = fse_enc_find_state(ll_tbl, llc, ll_s)
-            bw_write_bits(mut bw, (ll_s - ns.baseline).to_u64(), ns.num_bits)
-            ll_s = ns.table_idx
-        }
+            // State transitions in reverse of decode order (LL, ML, OF) => OF, ML, LL (<= 26 bits total).
+            let (n_of, b_of, nb_of) = fse_enc_step_raw(of_enc, of_st_tbl, sq.of_code, of_s)
+            of_s = n_of
+            acc = acc | (b_of << bits)
+            bits += nb_of.to_u64()
 
-        // Extra bits: LL, ML, OF.
-        bw_write_bits(mut bw, ll_add.to_u64(), ll_nb)
-        bw_write_bits(mut bw, ml_add.to_u64(), ml_nb)
-        bw_write_bits(mut bw, of_add.to_u64(), of_nb)
+            let (n_ml, b_ml, nb_ml) = fse_enc_step_raw(ml_enc, ml_st_tbl, sq.ml_code, ml_s)
+            ml_s = n_ml
+            acc = acc | (b_ml << bits)
+            bits += nb_ml.to_u64()
+
+            let (n_ll, b_ll, nb_ll) = fse_enc_step_raw(ll_enc, ll_st_tbl, sq.ll_code, ll_s)
+            ll_s = n_ll
+            acc = acc | (b_ll << bits)
+            bits += nb_ll.to_u64()
+
+            if bits >= 32u64 {
+                out.push_u32_le(acc.to_u32())
+                acc = acc >> 32u64
+                bits -= 32u64
+            }
+
+            // Extra bits: LL (<= 16), ML (<= 16) -> bits <= 25 + 32 = 57 < 64.
+            acc = acc | (sq.ll_extra.to_u64() << bits)
+            bits += ENC_LL_NB[sq.ll_code.to_u64() & 63u64].to_u64()
+            acc = acc | (sq.ml_extra.to_u64() << bits)
+            bits += ENC_ML_NB[sq.ml_code.to_u64() & 63u64].to_u64()
+            if bits >= 32u64 {
+                out.push_u32_le(acc.to_u32())
+                acc = acc >> 32u64
+                bits -= 32u64
+            }
+
+            // Extra bits: OF (<= 31) -> bits <= 25 + 31 = 56 < 64.
+            acc = acc | (sq.of_extra.to_u64() << bits)
+            bits += sq.of_code.to_u64()
+            if bits >= 32u64 {
+                out.push_u32_le(acc.to_u32())
+                acc = acc >> 32u64
+                bits -= 32u64
+            }
+        }
+    } else {
+        while idx > 0u64 {
+            idx -= 1u64
+            let sq: EncSeq = sequences[idx]
+
+            if !of_is_rle {
+                let (n_of, b_of, nb_of) = fse_enc_step_raw(of_enc, of_st_tbl, sq.of_code, of_s)
+                of_s = n_of
+                acc = acc | (b_of << bits)
+                bits += nb_of.to_u64()
+            }
+            if !ml_is_rle {
+                let (n_ml, b_ml, nb_ml) = fse_enc_step_raw(ml_enc, ml_st_tbl, sq.ml_code, ml_s)
+                ml_s = n_ml
+                acc = acc | (b_ml << bits)
+                bits += nb_ml.to_u64()
+            }
+            if !ll_is_rle {
+                let (n_ll, b_ll, nb_ll) = fse_enc_step_raw(ll_enc, ll_st_tbl, sq.ll_code, ll_s)
+                ll_s = n_ll
+                acc = acc | (b_ll << bits)
+                bits += nb_ll.to_u64()
+            }
+            if bits >= 32u64 {
+                out.push_u32_le(acc.to_u32())
+                acc = acc >> 32u64
+                bits -= 32u64
+            }
+
+            acc = acc | (sq.ll_extra.to_u64() << bits)
+            bits += ENC_LL_NB[sq.ll_code.to_u64() & 63u64].to_u64()
+            acc = acc | (sq.ml_extra.to_u64() << bits)
+            bits += ENC_ML_NB[sq.ml_code.to_u64() & 63u64].to_u64()
+            if bits >= 32u64 {
+                out.push_u32_le(acc.to_u32())
+                acc = acc >> 32u64
+                bits -= 32u64
+            }
+
+            acc = acc | (sq.of_extra.to_u64() << bits)
+            bits += sq.of_code.to_u64()
+            if bits >= 32u64 {
+                out.push_u32_le(acc.to_u32())
+                acc = acc >> 32u64
+                bits -= 32u64
+            }
+        }
     }
 
-    // Initial states in reverse of decode order (LL, OF, ML) => ML, OF, LL.
+    // Initial states in reverse of decode order (LL, OF, ML) => ML, OF, LL (<= 26 bits + 1 sentinel).
     if !ml_is_rle {
-        bw_write_bits(mut bw, ml_s.to_u64(), ml_tbl.acc_log)
+        let ml_mask: u32 = (1u32 << ml_log.to_u32()) - 1u32
+        acc = acc | ((ml_s & ml_mask).to_u64() << bits)
+        bits += ml_log
     }
     if !of_is_rle {
-        bw_write_bits(mut bw, of_s.to_u64(), of_tbl.acc_log)
+        let of_mask: u32 = (1u32 << of_log.to_u32()) - 1u32
+        acc = acc | ((of_s & of_mask).to_u64() << bits)
+        bits += of_log
     }
     if !ll_is_rle {
-        bw_write_bits(mut bw, ll_s.to_u64(), ll_tbl.acc_log)
+        let ll_mask: u32 = (1u32 << ll_log.to_u32()) - 1u32
+        acc = acc | ((ll_s & ll_mask).to_u64() << bits)
+        bits += ll_log
     }
+    acc = acc | (1u64 << bits)
+    bits += 1u64
 
-    bw_finish_sentinel(mut bw)
-    let bitstream: std.bytes.Bytes = bw_into_bytes(move bw)
-    out.push_bytes(bitstream.view_of())
+    while bits >= 8u64 {
+        out.push_byte((acc & 0xFFu64).to_u8())
+        acc = acc >> 8u64
+        bits -= 8u64
+    }
+    if bits > 0u64 {
+        out.push_byte((acc & 0xFFu64).to_u8())
+    }
 
     (move ll_c, move of_c, move ml_c)
 }
@@ -1136,27 +1376,28 @@ priv fn encode_sequences_section(
 /// Commit a chosen sequence table mode into persistent `EncState` after accepting a Compressed block.
 priv fn commit_seq_choice(
     move c: SeqEncChoice,
-    predef: FseEncTable,
+    mut prev_kind: u8,
+    mut prev_rle: u8,
     mut prev_tbl: Option<FseEncTable>,
-    mut prev_rle: Option<u8>,
 ) {
     match move c {
         .Predefined => {
-            prev_tbl = .Some(predef.clone())
-            prev_rle = .None
+            prev_kind = 1u8
         }
         .Rle(sym) => {
-            prev_rle = .Some(sym)
+            prev_kind = 2u8
+            prev_rle = sym
         }
-        .Custom(tbl) => {
+        .Custom(tbl, _) => {
+            prev_kind = 3u8
             prev_tbl = .Some(move tbl)
-            prev_rle = .None
         }
         .Repeat => {}
     }
 }
 
 /// Core Zstandard frame encoder supporting optional dictionary content and compression options.
+@overflow(wrap)
 priv fn compress_internal(
     data: [u8],
     dict_content: [u8],
@@ -1165,7 +1406,8 @@ priv fn compress_internal(
     opts: CompressOptions,
 ) -> Vec<u8> fails { ZstdError } {
     let n: u64 = data.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 64u64)
+    let init_out_cap: u64 = if opts.level == 0u8 { n + 64u64 } else { (n >> 2u64) + 256u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_out_cap)
     write_frame_header(mut out, n, opts, eff_dict_id)?
 
     if n == 0u64 {
@@ -1187,25 +1429,42 @@ priv fn compress_internal(
         MAX_BLOCK_SIZE.to_u64()
     }
 
-    let st: EncState = enc_state_new()?
+    if opts.level == 0u8 {
+        let raw_start: u64 = 0u64
+        while raw_start < n {
+            let rrem: u64 = n - raw_start
+            let rlen: u64 = if rrem < max_block { rrem } else { max_block }
+            let rend: u64 = raw_start + rlen
+            write_block_header(mut out, rend == n, .Raw, rlen.to_u32())
+            out.push_bytes(data[raw_start..rend])
+            raw_start = rend
+        }
+        if opts.checksum {
+            out.push_u32_le(zstd_checksum(data))
+        }
+        return out.into_vec()
+    }
+
+    let st: EncState = enc_state_new()
     st.rep0 = dict_rep[0u64]
     st.rep1 = dict_rep[1u64]
     st.rep2 = dict_rep[2u64]
 
-    let hash_bits: u32 = if opts.level <= 2u8 {
+    let use_fast_nodict: bool = opts.level <= 2u8 && dict_content.is_empty()
+    let hash_bits: u32 = if use_fast_nodict {
+        12u32
+    } else if opts.level <= 2u8 {
         if n <= 16384u64 { 11u32 } else if n <= 65536u64 { 12u32 } else { 13u32 }
     } else {
         14u32
     }
+    let hash_shift: u32 = 32u32 - hash_bits
     let hash_size: u64 = 1u64 << hash_bits.to_u64()
-    let chain_size: u64 = if opts.level >= 3u8 {
-        if window_size < 65536u64 { 65536u64 } else { 65536u64 }
-    } else {
-        1u64
-    }
+    let chain_size: u64 = if opts.level >= 3u8 { 65536u64 } else { 1u64 }
     let chain_mask: u64 = chain_size - 1u64
 
-    let head: Vec<u32> = if opts.level > 0u8 {
+    let head_fast: [u32; 4096] = [0u32; 4096]
+    let head: Vec<u32> = if !use_fast_nodict {
         Vec.filled<u32>(hash_size, 0u32)
     } else {
         Vec.new<u32>()
@@ -1217,18 +1476,12 @@ priv fn compress_internal(
     }
 
     // Seed hash table from dictionary content tail when compressing with a dictionary.
-    if opts.level > 0u8 && dict_content.len() >= 4u64 {
+    if dict_content.len() >= 4u64 {
         let dlen: u64 = dict_content.len()
         let seed_start: u64 = if dlen > window_size { dlen - window_size } else { 0u64 }
         let dp: u64 = seed_start
         while dp + 4u64 <= dlen {
-            let h: u64 = hash4(
-                dict_content[dp],
-                dict_content[dp + 1u64],
-                dict_content[dp + 2u64],
-                dict_content[dp + 3u64],
-                hash_bits,
-            )
+            let h: u64 = hash4_u32(std.bytes.load_u32_le(dict_content, dp), hash_shift)
             let old: u32 = head[h]
             head[h] = (dp + 1u64).to_u32()
             if opts.level >= 3u8 {
@@ -1238,9 +1491,9 @@ priv fn compress_internal(
         }
     }
 
-    let literals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_block)
-    let sequences: Vec<EncSeq> = Vec.with_capacity<EncSeq>((max_block >> 3u64) + 16u64)
-    let block_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_block + 64u64)
+    let literals: std.bytes.Bytes = std.bytes.Bytes.with_capacity((max_block >> 3u64) + 256u64)
+    let sequences: Vec<EncSeq> = Vec.with_capacity<EncSeq>((max_block >> 4u64) + 64u64)
+    let huff_scratch: std.bytes.Bytes = std.bytes.Bytes.new()
 
     let blk_start: u64 = 0u64
     while blk_start < n {
@@ -1249,13 +1502,6 @@ priv fn compress_internal(
         let blk_end: u64 = blk_start + blk_len
         let is_last: bool = blk_end == n
         let blk: [u8] = data[blk_start..blk_end]
-
-        if opts.level == 0u8 {
-            write_block_header(mut out, is_last, .Raw, blk_len.to_u32())
-            out.push_bytes(blk)
-            blk_start = blk_end
-            continue
-        }
 
         if is_uniform_bytes(blk) {
             write_block_header(mut out, is_last, .Rle, blk_len.to_u32())
@@ -1271,36 +1517,52 @@ priv fn compress_internal(
 
         literals.clear()
         sequences.clear()
-        block_buf.clear()
 
-        if opts.level <= 2u8 && dict_content.is_empty() {
+        let ll_counts: [u32; 64] = [0u32; 64]
+        let of_counts: [u32; 32] = [0u32; 32]
+        let ml_counts: [u32; 64] = [0u32; 64]
+
+        if use_fast_nodict {
             find_block_matches_fast_nodict(
                 data, blk_start, blk_end, window_size, opts.level,
-                mut head, hash_bits,
+                mut head_fast,
                 mut try_rep0, mut try_rep1, mut try_rep2,
                 mut literals, mut sequences,
+                mut ll_counts, mut of_counts, mut ml_counts,
             )
         } else {
             find_block_matches(
                 dict_content, data, blk_start, blk_end, window_size, opts.level,
-                mut head, mut prev, hash_bits, chain_mask,
+                mut head, mut prev, hash_shift, chain_mask,
                 mut try_rep0, mut try_rep1, mut try_rep2,
                 mut literals, mut sequences,
+                mut ll_counts, mut of_counts, mut ml_counts,
             )
         }
+
+        // Encode directly into `out` after a 3-byte placeholder header (zero intermediate block copy!).
+        let hdr_pos: u64 = out.len()
+        out.push_u24_le(0u32)
+        let body_start: u64 = out.len()
 
         let last_huff_v: Option<view HuffEncTable> = match st.last_huff {
             .Some(ht) => .Some(ht),
             .None => .None,
         }
         let new_huff: Option<HuffEncTable> = encode_literals_section(
-            literals.view_of(), last_huff_v, opts.level, mut block_buf,
+            literals.view_of(), last_huff_v, opts.level, mut huff_scratch, mut out,
         )
         let has_seq: bool = !sequences.is_empty()
-        let (ll_c, of_c, ml_c) = encode_sequences_section(sequences.view_of(), st, opts.level, mut block_buf)?
+        let (ll_c, of_c, ml_c) = encode_sequences_section(
+            sequences.view_of(), ll_counts, of_counts, ml_counts, st, opts.level, mut out,
+        )?
 
-        if block_buf.len() < blk_len && block_buf.len() <= MAX_BLOCK_SIZE.to_u64() {
-            // Accept Compressed block and commit state updates!
+        let comp_blk_len: u64 = out.len() - body_start
+        if comp_blk_len < blk_len && comp_blk_len <= MAX_BLOCK_SIZE.to_u64() {
+            // Accept Compressed block: patch 3-byte header in place and commit state updates!
+            let last_bit: u32 = if is_last { 1u32 } else { 0u32 }
+            let hdr_word: u32 = (comp_blk_len.to_u32() << 3u32) | (2u32 << 1u32) | last_bit
+            out.put_u24_le(hdr_pos, hdr_word)
             st.rep0 = try_rep0
             st.rep1 = try_rep1
             st.rep2 = try_rep2
@@ -1308,14 +1570,13 @@ priv fn compress_internal(
                 st.last_huff = .Some(move ht)
             }
             if has_seq {
-                commit_seq_choice(move ll_c, st.predef_ll, mut st.prev_ll, mut st.prev_ll_rle)
-                commit_seq_choice(move of_c, st.predef_of, mut st.prev_of, mut st.prev_of_rle)
-                commit_seq_choice(move ml_c, st.predef_ml, mut st.prev_ml, mut st.prev_ml_rle)
+                commit_seq_choice(move ll_c, mut st.prev_ll_kind, mut st.prev_ll_rle, mut st.prev_ll)
+                commit_seq_choice(move of_c, mut st.prev_of_kind, mut st.prev_of_rle, mut st.prev_of)
+                commit_seq_choice(move ml_c, mut st.prev_ml_kind, mut st.prev_ml_rle, mut st.prev_ml)
             }
-            write_block_header(mut out, is_last, .Compressed, block_buf.len().to_u32())
-            out.push_bytes(block_buf.view_of())
         } else {
-            // Compressed block did not shrink; emit Raw block without altering repeat offsets or entropy tables.
+            // Compressed block did not shrink; roll back `out` and emit Raw block without altering state.
+            out.truncate(hdr_pos)
             write_block_header(mut out, is_last, .Raw, blk_len.to_u32())
             out.push_bytes(blk)
         }

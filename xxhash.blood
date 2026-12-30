@@ -1,213 +1,43 @@
 /// Pure-Blood XXH64 implementation for RFC 8878 Zstandard content checksums.
-/// Implements the official Cyan4973 xxHash64 specification (seed 0, low 32 bits used by Zstd).
+/// Delegates to Blood's intrinsic-load scalar-lane `std.hash.xxh64` / `std.hash.Xxh64`
+/// (official Cyan4973 xxHash64 specification, seed 0, low 32 bits used by Zstd).
 namespace zstd
 
 priv const XXH_PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87u64
-priv const XXH_PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4Fu64
-priv const XXH_PRIME64_3: u64 = 0x1656_67B1_9E37_79F9u64
-priv const XXH_PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63u64
-priv const XXH_PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5u64
-
-@inline(always)
-@overflow(wrap)
-priv fn xxh_read_u32_le(data: [u8], pos: u64) -> u64 {
-    data[pos].to_u64()
-        | (data[pos + 1u64].to_u64() << 8u64)
-        | (data[pos + 2u64].to_u64() << 16u64)
-        | (data[pos + 3u64].to_u64() << 24u64)
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn xxh_read_u64_le(data: [u8], pos: u64) -> u64 {
-    data[pos].to_u64()
-        | (data[pos + 1u64].to_u64() << 8u64)
-        | (data[pos + 2u64].to_u64() << 16u64)
-        | (data[pos + 3u64].to_u64() << 24u64)
-        | (data[pos + 4u64].to_u64() << 32u64)
-        | (data[pos + 5u64].to_u64() << 40u64)
-        | (data[pos + 6u64].to_u64() << 48u64)
-        | (data[pos + 7u64].to_u64() << 56u64)
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn xxh64_round(acc: u64, input: u64) -> u64 {
-    let a: u64 = acc + input * XXH_PRIME64_2
-    a.rotate_left(31u64) * XXH_PRIME64_1
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
-    let v: u64 = xxh64_round(0u64, val)
-    let a: u64 = acc ^ v
-    a * XXH_PRIME64_1 + XXH_PRIME64_4
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn xxh64_avalanche(h: u64) -> u64 {
-    let x: u64 = h ^ (h >> 33u64)
-    let y: u64 = x * XXH_PRIME64_2
-    let z: u64 = y ^ (y >> 29u64)
-    let w: u64 = z * XXH_PRIME64_3
-    w ^ (w >> 32u64)
-}
-
-@inline
-@overflow(wrap)
-priv fn xxh64_finalize_tail(h_in: u64, data: [u8], start: u64, end: u64) -> u64 {
-    let h: u64 = h_in
-    let p: u64 = start
-    while p + 8u64 <= end {
-        let k1: u64 = xxh64_round(0u64, xxh_read_u64_le(data, p))
-        h = (h ^ k1).rotate_left(27u64) * XXH_PRIME64_1 + XXH_PRIME64_4
-        p += 8u64
-    }
-    if p + 4u64 <= end {
-        h = (h ^ (xxh_read_u32_le(data, p) * XXH_PRIME64_1)).rotate_left(23u64) * XXH_PRIME64_2 + XXH_PRIME64_3
-        p += 4u64
-    }
-    while p < end {
-        h = (h ^ (data[p].to_u64() * XXH_PRIME64_5)).rotate_left(11u64) * XXH_PRIME64_1
-        p += 1u64
-    }
-    xxh64_avalanche(h)
-}
 
 /// Compute the 64-bit XXH64 hash of `data` with the given `seed`.
-@overflow(wrap)
+@inline
 pub fn xxh64(data: [u8], seed: u64) -> u64 {
-    let n: u64 = data.len()
-    let p: u64 = 0u64
-    let h64: u64 = 0u64
-    if n >= 32u64 {
-        let limit: u64 = n - 32u64
-        let v1: u64 = seed + XXH_PRIME64_1 + XXH_PRIME64_2
-        let v2: u64 = seed + XXH_PRIME64_2
-        let v3: u64 = seed
-        let v4: u64 = seed - XXH_PRIME64_1
-        while p <= limit {
-            v1 = xxh64_round(v1, xxh_read_u64_le(data, p))
-            v2 = xxh64_round(v2, xxh_read_u64_le(data, p + 8u64))
-            v3 = xxh64_round(v3, xxh_read_u64_le(data, p + 16u64))
-            v4 = xxh64_round(v4, xxh_read_u64_le(data, p + 24u64))
-            p += 32u64
-        }
-        h64 = v1.rotate_left(1u64) + v2.rotate_left(7u64) + v3.rotate_left(12u64) + v4.rotate_left(18u64)
-        h64 = xxh64_merge_round(h64, v1)
-        h64 = xxh64_merge_round(h64, v2)
-        h64 = xxh64_merge_round(h64, v3)
-        h64 = xxh64_merge_round(h64, v4)
-    } else {
-        h64 = seed + XXH_PRIME64_5
-    }
-    h64 += n
-    xxh64_finalize_tail(h64, data, p, n)
+    std.hash.xxh64(data, seed)
 }
 
 /// Compute the 32-bit Zstandard content checksum (low 32 bits of `xxh64(data, 0)`).
-@inline
+@inline(always)
 pub fn zstd_checksum(data: [u8]) -> u32 {
-    (xxh64(data, 0u64) & 0xFFFF_FFFFu64).to_u32()
+    (std.hash.xxh64(data, 0u64) & 0xFFFF_FFFFu64).to_u32()
 }
 
 /// Streaming XXH64 hasher supporting arbitrary chunked updates.
 pub struct Xxh64Hasher {
-    priv total_len: u64,
-    priv seed: u64,
-    priv v1: u64,
-    priv v2: u64,
-    priv v3: u64,
-    priv v4: u64,
-    priv mem: [u8; 32],
-    priv mem_size: u64,
+    priv inner: std.hash.Xxh64,
 }
 
 /// Create a new streaming XXH64 hasher initialized with `seed`.
-@overflow(wrap)
+@inline
 pub fn Xxh64Hasher.new(seed: u64) -> Xxh64Hasher {
     Xxh64Hasher {
-        total_len: 0u64,
-        seed,
-        v1: seed + XXH_PRIME64_1 + XXH_PRIME64_2,
-        v2: seed + XXH_PRIME64_2,
-        v3: seed,
-        v4: seed - XXH_PRIME64_1,
-        mem: [0u8; 32],
-        mem_size: 0u64,
+        inner: std.hash.Xxh64.new(seed),
     }
 }
 
 /// Feed additional bytes into the streaming XXH64 hasher.
-@overflow(wrap)
+@inline
 pub fn Xxh64Hasher.update(mut h: Xxh64Hasher, data: [u8]) {
-    let n: u64 = data.len()
-    if n == 0u64 {
-        return
-    }
-    h.total_len += n
-    let p: u64 = 0u64
-
-    if h.mem_size + n < 32u64 {
-        let i: u64 = 0u64
-        while i < n {
-            h.mem[h.mem_size + i] = data[i]
-            i += 1u64
-        }
-        h.mem_size += n
-        return
-    }
-
-    if h.mem_size > 0u64 {
-        let fill: u64 = 32u64 - h.mem_size
-        let i: u64 = 0u64
-        while i < fill {
-            h.mem[h.mem_size + i] = data[i]
-            i += 1u64
-        }
-        let m: [u8] = h.mem
-        h.v1 = xxh64_round(h.v1, xxh_read_u64_le(m, 0u64))
-        h.v2 = xxh64_round(h.v2, xxh_read_u64_le(m, 8u64))
-        h.v3 = xxh64_round(h.v3, xxh_read_u64_le(m, 16u64))
-        h.v4 = xxh64_round(h.v4, xxh_read_u64_le(m, 24u64))
-        p = fill
-        h.mem_size = 0u64
-    }
-
-    while p + 32u64 <= n {
-        h.v1 = xxh64_round(h.v1, xxh_read_u64_le(data, p))
-        h.v2 = xxh64_round(h.v2, xxh_read_u64_le(data, p + 8u64))
-        h.v3 = xxh64_round(h.v3, xxh_read_u64_le(data, p + 16u64))
-        h.v4 = xxh64_round(h.v4, xxh_read_u64_le(data, p + 24u64))
-        p += 32u64
-    }
-
-    if p < n {
-        let rem: u64 = n - p
-        let i: u64 = 0u64
-        while i < rem {
-            h.mem[i] = data[p + i]
-            i += 1u64
-        }
-        h.mem_size = rem
-    }
+    h.inner.update(data)
 }
 
 /// Finalize the streaming XXH64 hash without mutating the hasher state.
-@overflow(wrap)
+@inline
 pub fn Xxh64Hasher.finish(h: Xxh64Hasher) -> u64 {
-    let h64: u64 = if h.total_len >= 32u64 {
-        let acc: u64 = h.v1.rotate_left(1u64) + h.v2.rotate_left(7u64) + h.v3.rotate_left(12u64) + h.v4.rotate_left(18u64)
-        let a1: u64 = xxh64_merge_round(acc, h.v1)
-        let a2: u64 = xxh64_merge_round(a1, h.v2)
-        let a3: u64 = xxh64_merge_round(a2, h.v3)
-        xxh64_merge_round(a3, h.v4)
-    } else {
-        h.seed + XXH_PRIME64_5
-    }
-    h64 += h.total_len
-    let m: [u8] = h.mem
-    xxh64_finalize_tail(h64, m, 0u64, h.mem_size)
+    h.inner.finish()
 }
