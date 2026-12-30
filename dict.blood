@@ -1,0 +1,116 @@
+/// RFC 8878 §5 Zstandard dictionary support (both raw-content and formatted `0xEC30A437` dictionaries).
+namespace zstd
+
+/// Magic number (`0xEC30A437`, little-endian `[0x37, 0xA4, 0x30, 0xEC]`) identifying a formatted Zstd dictionary.
+pub const DICT_MAGIC: u32 = 0xEC30_A437u32
+
+/// Parsed Zstandard dictionary (either raw content or formatted with pre-populated entropy tables
+/// and initial repeat offsets).
+pub struct Dictionary {
+    /// Dictionary ID (`0` for raw content dictionaries or formatted dicts with zero ID).
+    pub id: u32,
+    /// Whether this dictionary carries pre-populated Huffman and FSE tables.
+    pub formatted: bool,
+    /// Pre-populated Huffman table (valid when `formatted` is true).
+    pub huffman: HuffmanTable,
+    /// Pre-populated FSE Offset table (valid when `formatted` is true).
+    pub fse_of: FseTable,
+    /// Pre-populated FSE Match Length table (valid when `formatted` is true).
+    pub fse_ml: FseTable,
+    /// Pre-populated FSE Literal Length table (valid when `formatted` is true).
+    pub fse_ll: FseTable,
+    /// Initial 3 repeat offsets (`[1, 4, 8]` for raw dictionaries).
+    pub offset_hist: [u32; 3],
+    /// Historical content bytes referenced by match offsets past the start of the frame.
+    pub content: Vec<u8>,
+}
+
+/// Construct a raw content dictionary (`id = 0`, no pre-populated entropy tables, repeat offsets `[1, 4, 8]`).
+pub fn Dictionary.from_raw(data: [u8]) -> Dictionary {
+    let content: Vec<u8> = Vec.with_capacity_u8(data.len())
+    content.push_bytes(data)
+    Dictionary {
+        id: 0u32,
+        formatted: false,
+        huffman: HuffmanTable.empty(),
+        fse_of: FseTable.empty(OF_MAX_SYMBOL),
+        fse_ml: FseTable.empty(ML_MAX_SYMBOL),
+        fse_ll: FseTable.empty(LL_MAX_SYMBOL),
+        offset_hist: [1u32, 4u32, 8u32],
+        content: move content,
+    }
+}
+
+/// Construct a raw content dictionary with an explicit non-zero dictionary ID.
+pub fn Dictionary.from_raw_with_id(id: u32, data: [u8]) -> Dictionary {
+    let d: Dictionary = Dictionary.from_raw(data)
+    d.id = id
+    move d
+}
+
+/// Parse a formatted RFC 8878 §5 Zstandard dictionary starting with `DICT_MAGIC` (`0xEC30A437`).
+pub fn Dictionary.from_formatted(raw: [u8]) -> Dictionary fails { ZstdError } {
+    if raw.len() < 8u64 {
+        fail .InvalidDictionary
+    }
+    let magic: u32 = read_u32_le(raw, 0u64)
+    if magic != DICT_MAGIC {
+        fail .InvalidDictionary
+    }
+    let id: u32 = read_u32_le(raw, 4u64)
+    let pos: u64 = 8u64
+
+    let (huffman, huf_bytes) = read_huffman_table(raw[pos..raw.len()]) catch { _ => fail .InvalidDictionary }
+    pos += huf_bytes
+    if pos > raw.len() {
+        fail .InvalidDictionary
+    }
+
+    // RFC 8878 §5 dictionary FSE table order: Offset -> Match Length -> Literal Length.
+    let (fse_of, of_bytes) = read_fse_table(raw[pos..raw.len()], OF_MAX_SYMBOL, OF_MAX_LOG) catch { _ => fail .InvalidDictionary }
+    pos += of_bytes
+    if pos > raw.len() {
+        fail .InvalidDictionary
+    }
+
+    let (fse_ml, ml_bytes) = read_fse_table(raw[pos..raw.len()], ML_MAX_SYMBOL, ML_MAX_LOG) catch { _ => fail .InvalidDictionary }
+    pos += ml_bytes
+    if pos > raw.len() {
+        fail .InvalidDictionary
+    }
+
+    let (fse_ll, ll_bytes) = read_fse_table(raw[pos..raw.len()], LL_MAX_SYMBOL, LL_MAX_LOG) catch { _ => fail .InvalidDictionary }
+    pos += ll_bytes
+    if pos > raw.len() || raw.len() - pos < 12u64 {
+        fail .InvalidDictionary
+    }
+
+    let off1: u32 = read_u32_le(raw, pos)
+    let off2: u32 = read_u32_le(raw, pos + 4u64)
+    let off3: u32 = read_u32_le(raw, pos + 8u64)
+    pos += 12u64
+
+    let rem: u64 = raw.len() - pos
+    let content: Vec<u8> = Vec.with_capacity_u8(rem)
+    content.push_bytes(raw[pos..raw.len()])
+
+    Dictionary {
+        id,
+        formatted: true,
+        huffman: move huffman,
+        fse_of: move fse_of,
+        fse_ml: move fse_ml,
+        fse_ll: move fse_ll,
+        offset_hist: [off1, off2, off3],
+        content: move content,
+    }
+}
+
+/// Auto-detect and parse either a formatted Zstd dictionary (`0xEC30A437` magic) or a raw content dictionary.
+pub fn Dictionary.parse(raw: [u8]) -> Dictionary fails { ZstdError } {
+    if raw.len() >= 4u64 && read_u32_le(raw, 0u64) == DICT_MAGIC {
+        Dictionary.from_formatted(raw)?
+    } else {
+        Dictionary.from_raw(raw)
+    }
+}

@@ -1,0 +1,590 @@
+/// RFC 8878 §4.2 Huff0 canonical Huffman decoding and length-limited encoding.
+/// Supports both direct 4-bit weights and FSE-compressed interleaved weights, as well as
+/// 1-stream and 4-stream Huffman literal decoding and encoding.
+namespace zstd
+
+priv const HUF_MAX_BITS: u8 = 11u8
+
+/// Compact 2-byte Huffman lookup table entry.
+@derive(Copy, Eq, Show)
+pub struct HuffEntry {
+    pub symbol: u8,
+    pub num_bits: u8,
+}
+
+/// Decoded Huff0 table supporting O(1) prefix decoding (`1 << max_num_bits` entries, at most 2048).
+pub struct HuffmanTable {
+    pub decode: Vec<HuffEntry>,
+    pub max_num_bits: u8,
+}
+
+/// Construct an uninitialized empty Huffman table.
+pub fn HuffmanTable.empty() -> HuffmanTable {
+    HuffmanTable {
+        decode: Vec.new<HuffEntry>(),
+        max_num_bits: 0u8,
+    }
+}
+
+/// Whether this Huffman table has been populated with valid codes.
+@inline
+pub fn HuffmanTable.is_initialized(t: HuffmanTable) -> bool {
+    t.max_num_bits > 0u8 && !t.decode.is_empty()
+}
+
+/// Build a canonical Huff0 decoding table from `weights` (all symbols except the final inferred symbol).
+pub fn build_huffman_table_from_weights(weights: [u8]) -> HuffmanTable fails { ZstdError } {
+    let wlen: u64 = weights.len()
+    if wlen == 0u64 || wlen > 255u64 {
+        fail .InvalidHuffmanTable
+    }
+    let weight_sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < wlen {
+        let w: u8 = weights[i]
+        if w > HUF_MAX_BITS {
+            fail .InvalidHuffmanTable
+        }
+        if w > 0u8 {
+            weight_sum += 1u32 << (w - 1u8).to_u32()
+        }
+        i += 1u64
+    }
+    if weight_sum == 0u32 {
+        fail .InvalidHuffmanTable
+    }
+    let max_bits: u8 = highest_bit_u32(weight_sum).to_u8()
+    if max_bits == 0u8 || max_bits > HUF_MAX_BITS {
+        fail .InvalidHuffmanTable
+    }
+    let total_weight: u32 = 1u32 << max_bits.to_u32()
+    let left_over: u32 = total_weight - weight_sum
+    if left_over == 0u32 || (left_over & (left_over - 1u32)) != 0u32 {
+        fail .InvalidHuffmanTable
+    }
+    let last_weight: u8 = highest_bit_u32(left_over).to_u8()
+
+    let num_syms: u64 = wlen + 1u64
+    let sym_bits: [u8; 256] = [0u8; 256]
+    let bit_ranks: [u32; 12] = [0u32; 12]
+
+    i = 0u64
+    while i < wlen {
+        let w: u8 = weights[i]
+        if w > 0u8 {
+            let nb: u8 = max_bits + 1u8 - w
+            sym_bits[i] = nb
+            bit_ranks[nb.to_u64()] += 1u32
+        }
+        i += 1u64
+    }
+    let last_nb: u8 = max_bits + 1u8 - last_weight
+    sym_bits[wlen] = last_nb
+    bit_ranks[last_nb.to_u64()] += 1u32
+
+    let table_size: u64 = 1u64 << max_bits.to_u64()
+    let rank_idx: [u64; 12] = [0u64; 12]
+    rank_idx[max_bits.to_u64()] = 0u64
+    let b: u64 = max_bits.to_u64()
+    while b >= 1u64 {
+        let shift: u64 = max_bits.to_u64() - b
+        rank_idx[b - 1u64] = rank_idx[b] + (bit_ranks[b].to_u64() << shift)
+        b -= 1u64
+    }
+    if rank_idx[0u64] != table_size {
+        fail .InvalidHuffmanTable
+    }
+
+    let decode: Vec<HuffEntry> = Vec.filled<HuffEntry>(
+        table_size,
+        HuffEntry { symbol: 0u8, num_bits: 0u8 },
+    )
+    i = 0u64
+    while i < num_syms {
+        let nb: u8 = sym_bits[i]
+        if nb > 0u8 {
+            let nbu: u64 = nb.to_u64()
+            let base: u64 = rank_idx[nbu]
+            let span: u64 = 1u64 << (max_bits.to_u64() - nbu)
+            rank_idx[nbu] = base + span
+            let entry: HuffEntry = HuffEntry { symbol: i.to_u8(), num_bits: nb }
+            let k: u64 = 0u64
+            while k < span {
+                decode[base + k] = entry
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    HuffmanTable {
+        decode: move decode,
+        max_num_bits: max_bits,
+    }
+}
+
+/// Read a Huff0 tree description from `src` (either direct 4-bit weights or FSE-compressed weights),
+/// returning `(table, bytes_read)`.
+pub fn read_huffman_table(src: [u8]) -> (HuffmanTable, u64) fails { ZstdError } {
+    if src.is_empty() {
+        fail .UnexpectedEof
+    }
+    let header: u8 = src[0u64]
+    let weights: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let bytes_read: u64 = 0u64
+
+    if header < 128u8 {
+        let comp_size: u64 = header.to_u64()
+        if src.len() < 1u64 + comp_size {
+            fail .UnexpectedEof
+        }
+        let fse_slice: [u8] = src[1u64..1u64 + comp_size]
+        let (fse_tbl, hdr_len) = read_fse_table(fse_slice, 255u8, 6u8)?
+        if hdr_len >= comp_size {
+            fail .InvalidHuffmanTable
+        }
+        let stream: [u8] = fse_slice[hdr_len..comp_size]
+        let br: ReverseBitReader = rbr_new(stream)
+        rbr_skip_sentinel(mut br, stream)?
+
+        let acc: u8 = fse_tbl.accuracy_log
+        if rbr_bits_remaining(br) < acc.to_i64() * 2i64 {
+            fail .InvalidHuffmanTable
+        }
+        let s1: u64 = rbr_get_bits(mut br, stream, acc)
+        let s2: u64 = rbr_get_bits(mut br, stream, acc)
+
+        loop {
+            let e1: FseEntry = fse_tbl.decode[s1]
+            weights.push(e1.symbol)
+            s1 = e1.baseline.to_u64() + rbr_get_bits(mut br, stream, e1.num_bits)
+            if rbr_bits_remaining(br) < 0i64 {
+                if weights.len() >= 255u64 {
+                    fail .InvalidHuffmanTable
+                }
+                weights.push(fse_tbl.decode[s2].symbol)
+                break
+            }
+            if weights.len() >= 255u64 {
+                fail .InvalidHuffmanTable
+            }
+
+            let e2: FseEntry = fse_tbl.decode[s2]
+            weights.push(e2.symbol)
+            s2 = e2.baseline.to_u64() + rbr_get_bits(mut br, stream, e2.num_bits)
+            if rbr_bits_remaining(br) < 0i64 {
+                if weights.len() >= 255u64 {
+                    fail .InvalidHuffmanTable
+                }
+                weights.push(fse_tbl.decode[s1].symbol)
+                break
+            }
+            if weights.len() >= 255u64 {
+                fail .InvalidHuffmanTable
+            }
+        }
+        bytes_read = 1u64 + comp_size
+    } else {
+        let num_weights: u64 = (header - 127u8).to_u64()
+        let bytes_needed: u64 = (num_weights + 1u64) >> 1u64
+        if src.len() < 1u64 + bytes_needed {
+            fail .UnexpectedEof
+        }
+        let idx: u64 = 0u64
+        while idx < num_weights {
+            let raw_b: u8 = src[1u64 + (idx >> 1u64)]
+            let w: u8 = if (idx & 1u64) == 0u64 { raw_b >> 4u8 } else { raw_b & 0x0Fu8 }
+            weights.push(w)
+            idx += 1u64
+        }
+        bytes_read = 1u64 + bytes_needed
+    }
+
+    let table: HuffmanTable = build_huffman_table_from_weights(weights.view_of())?
+    (move table, bytes_read)
+}
+
+/// Decode one reverse Huff0 bitstream into `out`, enforcing an upper bound `max_out` on total `out.len()`.
+@inline
+priv fn decode_huffman_stream(
+    table: HuffmanTable,
+    stream: [u8],
+    mut out: std.bytes.Bytes,
+    max_out: u64,
+) -> () fails { ZstdError } {
+    let br: ReverseBitReader = rbr_new(stream)
+    rbr_skip_sentinel(mut br, stream)?
+    let max_bits: u8 = table.max_num_bits
+    let mask: u64 = (1u64 << max_bits.to_u64()) - 1u64
+    let stop_rem: i64 = 0i64 - max_bits.to_i64()
+
+    let state: u64 = rbr_get_bits(mut br, stream, max_bits)
+    while rbr_bits_remaining(br) > stop_rem {
+        if out.len() >= max_out {
+            fail .CorruptLiteralsStream
+        }
+        let entry: HuffEntry = table.decode[state]
+        out.push_byte(entry.symbol)
+        let nb: u8 = entry.num_bits
+        let next_bits: u64 = rbr_get_bits(mut br, stream, nb)
+        state = ((state << nb.to_u64()) & mask) | next_bits
+    }
+    if rbr_bits_remaining(br) != stop_rem {
+        fail .CorruptLiteralsStream
+    }
+}
+
+/// Canonical Huff0 encoding table storing `(code, num_bits)` per byte symbol.
+priv struct HuffEncTable {
+    priv codes: [u16; 256],
+    priv num_bits: [u8; 256],
+    priv max_bits: u8,
+    priv last_symbol: u8,
+}
+
+/// Node used during frequency-weighted Huffman tree construction.
+@derive(Copy, Eq, Show)
+priv struct HuffNode {
+    priv freq: u64,
+    priv left: i16,
+    priv right: i16,
+    priv sym: i16,
+    priv depth: u8,
+}
+
+/// Build a frequency-optimal, length-limited (`<= 11` bits) canonical Huff0 encoding table from `counts`.
+/// Fails if fewer than 2 distinct symbols have non-zero frequency.
+priv fn build_huff_enc_from_counts(counts: [u32; 256]) -> HuffEncTable fails { ZstdError } {
+    let nodes: Vec<HuffNode> = Vec.with_capacity<HuffNode>(512u64)
+    let active_syms: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let last_sym: u8 = 0u8
+
+    let s: u64 = 0u64
+    while s < 256u64 {
+        let c: u32 = counts[s]
+        if c > 0u32 {
+            nodes.push(HuffNode {
+                freq: c.to_u64(),
+                left: -1i16,
+                right: -1i16,
+                sym: s.to_i16(),
+                depth: 0u8,
+            })
+            active_syms.push(s.to_u8())
+            last_sym = s.to_u8()
+        }
+        s += 1u64
+    }
+    let k: u64 = active_syms.len()
+    if k < 2u64 {
+        fail .InvalidHuffmanTable
+    }
+
+    // Track active root node indices (simple selection of two smallest; k <= 256).
+    let roots: Vec<u16> = Vec.with_capacity<u16>(k)
+    let i: u64 = 0u64
+    while i < k {
+        roots.push(i.to_u16())
+        i += 1u64
+    }
+
+    while roots.len() > 1u64 {
+        let m1_pos: u64 = 0u64
+        let m2_pos: u64 = 1u64
+        if nodes[roots[m2_pos].to_u64()].freq < nodes[roots[m1_pos].to_u64()].freq {
+            m1_pos = 1u64
+            m2_pos = 0u64
+        }
+        let j: u64 = 2u64
+        while j < roots.len() {
+            let f: u64 = nodes[roots[j].to_u64()].freq
+            if f < nodes[roots[m1_pos].to_u64()].freq {
+                m2_pos = m1_pos
+                m1_pos = j
+            } else if f < nodes[roots[m2_pos].to_u64()].freq {
+                m2_pos = j
+            }
+            j += 1u64
+        }
+        let n1: u16 = roots[m1_pos]
+        let n2: u16 = roots[m2_pos]
+        let new_id: u16 = nodes.len().to_u16()
+        nodes.push(HuffNode {
+            freq: nodes[n1.to_u64()].freq + nodes[n2.to_u64()].freq,
+            left: n1.to_i16(),
+            right: n2.to_i16(),
+            sym: -1i16,
+            depth: 0u8,
+        })
+        // Replace one slot and swap-remove the other.
+        let hi_pos: u64 = if m1_pos > m2_pos { m1_pos } else { m2_pos }
+        let lo_pos: u64 = if m1_pos < m2_pos { m1_pos } else { m2_pos }
+        roots[lo_pos] = new_id
+        let last_r: u16 = roots[roots.len() - 1u64]
+        roots[hi_pos] = last_r
+        roots.truncate(roots.len() - 1u64)
+    }
+
+    // Propagate depths top-down from root (nodes are created bottom-up, so reverse iteration visits parents first!).
+    let root_id: u64 = roots[0u64].to_u64()
+    nodes[root_id].depth = 0u8
+    let idx: u64 = nodes.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let nd: HuffNode = nodes[idx]
+        if nd.left >= 0i16 {
+            nodes[nd.left.to_u64()].depth = nd.depth + 1u8
+        }
+        if nd.right >= 0i16 {
+            nodes[nd.right.to_u64()].depth = nd.depth + 1u8
+        }
+    }
+
+    let depths: [u8; 256] = [0u8; 256]
+    let max_d: u8 = 0u8
+    i = 0u64
+    while i < k {
+        let nd: HuffNode = nodes[i]
+        let sym_u: u64 = nd.sym.to_u64()
+        let d: u8 = if nd.depth == 0u8 { 1u8 } else { nd.depth }
+        depths[sym_u] = d
+        if d > max_d {
+            max_d = d
+        }
+        i += 1u64
+    }
+
+    // Length-limit to HUF_MAX_BITS (11) preserving exact Kraft sum == 2^11.
+    if max_d > HUF_MAX_BITS {
+        let kraft: u32 = 0u32
+        i = 0u64
+        while i < k {
+            let su: u64 = active_syms[i].to_u64()
+            if depths[su] > HUF_MAX_BITS {
+                depths[su] = HUF_MAX_BITS
+            }
+            kraft += 1u32 << (HUF_MAX_BITS - depths[su]).to_u32()
+            i += 1u64
+        }
+        let target: u32 = 1u32 << HUF_MAX_BITS.to_u32()
+        while kraft > target {
+            // Increment depth of symbol with largest depth < 11 (tie-break lowest frequency).
+            let pick: u64 = 0u64
+            let pick_d: u8 = 0u8
+            let pick_freq: u32 = std.u32.MAX
+            let j: u64 = 0u64
+            while j < k {
+                let su: u64 = active_syms[j].to_u64()
+                let d: u8 = depths[su]
+                if d < HUF_MAX_BITS {
+                    if d > pick_d || (d == pick_d && counts[su] < pick_freq) {
+                        pick = su
+                        pick_d = d
+                        pick_freq = counts[su]
+                    }
+                }
+                j += 1u64
+            }
+            depths[pick] = pick_d + 1u8
+            kraft -= 1u32 << (HUF_MAX_BITS - depths[pick]).to_u32()
+        }
+        while kraft < target {
+            let rem: u32 = target - kraft
+            // Decrement depth of symbol with highest frequency whose gain fits inside `rem`.
+            let pick: u64 = 0u64
+            let found: bool = false
+            let pick_freq: u32 = 0u32
+            let j: u64 = 0u64
+            while j < k {
+                let su: u64 = active_syms[j].to_u64()
+                let d: u8 = depths[su]
+                if d > 1u8 {
+                    let gain: u32 = 1u32 << (HUF_MAX_BITS - d).to_u32()
+                    if gain <= rem && (!found || counts[su] > pick_freq) {
+                        pick = su
+                        found = true
+                        pick_freq = counts[su]
+                    }
+                }
+                j += 1u64
+            }
+            if !found {
+                fail .InvalidHuffmanTable
+            }
+            let gain: u32 = 1u32 << (HUF_MAX_BITS - depths[pick]).to_u32()
+            depths[pick] -= 1u8
+            kraft += gain
+        }
+        max_d = 0u8
+        i = 0u64
+        while i < k {
+            let d: u8 = depths[active_syms[i].to_u64()]
+            if d > max_d {
+                max_d = d
+            }
+            i += 1u64
+        }
+    }
+
+    // Assign canonical RFC 8878 §4.2.2 prefix codes from depths.
+    let bit_ranks: [u32; 12] = [0u32; 12]
+    i = 0u64
+    while i < k {
+        let nb: u8 = depths[active_syms[i].to_u64()]
+        bit_ranks[nb.to_u64()] += 1u32
+        i += 1u64
+    }
+    let next_code: [u32; 12] = [0u32; 12]
+    let cur: u32 = 0u32
+    let b: u64 = max_d.to_u64()
+    while b >= 1u64 {
+        next_code[b] = cur
+        cur = (cur + bit_ranks[b]) >> 1u32
+        b -= 1u64
+    }
+
+    let codes: [u16; 256] = [0u16; 256]
+    s = 0u64
+    while s <= last_sym.to_u64() {
+        let nb: u8 = depths[s]
+        if nb > 0u8 {
+            let c: u32 = next_code[nb.to_u64()]
+            next_code[nb.to_u64()] = c + 1u32
+            codes[s] = c.to_u16()
+        }
+        s += 1u64
+    }
+
+    HuffEncTable {
+        codes,
+        num_bits: depths,
+        max_bits: max_d,
+        last_symbol: last_sym,
+    }
+}
+
+/// Check if an existing `HuffEncTable` can encode all symbols with `counts[s] > 0`, returning
+/// the total encoded bit count (or `.None` if any symbol is missing).
+priv fn huff_enc_bits_for_counts(t: HuffEncTable, counts: [u32; 256]) -> Option<u64> {
+    let total_bits: u64 = 0u64
+    let s: u64 = 0u64
+    while s < 256u64 {
+        let c: u32 = counts[s]
+        if c > 0u32 {
+            let nb: u8 = t.num_bits[s]
+            if nb == 0u8 {
+                return .None
+            }
+            total_bits += c.to_u64() * nb.to_u64()
+        }
+        s += 1u64
+    }
+    .Some(total_bits)
+}
+
+/// Serialize the Huff0 weights header into `out`, choosing the smaller of direct 4-bit encoding
+/// and FSE-compressed interleaved weights.
+priv fn huff_enc_write_header(t: HuffEncTable, mut out: std.bytes.Bytes) -> () fails { ZstdError } {
+    let num_weights: u64 = t.last_symbol.to_u64()
+    if num_weights == 0u64 {
+        fail .InvalidHuffmanTable
+    }
+    let weights: Vec<u8> = Vec.with_capacity<u8>(num_weights)
+    let w_counts: [u32; 16] = [0u32; 16]
+    let distinct_w: u64 = 0u64
+    let s: u64 = 0u64
+    while s < num_weights {
+        let nb: u8 = t.num_bits[s]
+        let w: u8 = if nb == 0u8 { 0u8 } else { t.max_bits + 1u8 - nb }
+        weights.push(w)
+        if w_counts[w.to_u64()] == 0u32 {
+            distinct_w += 1u64
+        }
+        w_counts[w.to_u64()] += 1u32
+        s += 1u64
+    }
+
+    let direct_ok: bool = num_weights <= 128u64
+    let direct_size: u64 = 1u64 + ((num_weights + 1u64) >> 1u64)
+
+    // Try FSE-compressed weights when beneficial (or required when num_weights > 128).
+    if distinct_w >= 2u64 && num_weights >= 4u64 && (!direct_ok || num_weights > 16u64) {
+        let try_fse = try {
+            let fse_tbl: FseEncTable = build_fse_enc_from_counts(w_counts, 6u8, true)?
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            encode_fse_interleaved(fse_tbl, weights.view_of(), mut tmp)
+            move tmp
+        }
+        if try_fse is .Ok(fse_bytes) {
+            if fse_bytes.len() > 0u64 && fse_bytes.len() < 128u64 {
+                if !direct_ok || (1u64 + fse_bytes.len() < direct_size) {
+                    out.push_byte(fse_bytes.len().to_u8())
+                    out.push_bytes(fse_bytes.view_of())
+                    return
+                }
+            }
+        }
+    }
+
+    if !direct_ok {
+        fail .InvalidHuffmanTable
+    }
+    out.push_byte((num_weights + 127u64).to_u8())
+    let i: u64 = 0u64
+    while i + 1u64 < num_weights {
+        let b: u8 = (weights[i] << 4u8) | (weights[i + 1u64] & 0x0Fu8)
+        out.push_byte(b)
+        i += 2u64
+    }
+    if (num_weights & 1u64) == 1u64 {
+        out.push_byte(weights[num_weights - 1u64] << 4u8)
+    }
+}
+
+/// Encode a single reverse Huffman literal stream into `out`.
+priv fn huff_enc_stream(t: HuffEncTable, data: [u8], mut out: std.bytes.Bytes) {
+    let bw: BitWriter = bw_with_capacity(data.len() + 4u64)
+    let i: u64 = data.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sym: u64 = data[i].to_u64()
+        bw_write_bits(mut bw, t.codes[sym].to_u64(), t.num_bits[sym])
+    }
+    bw_finish_sentinel(mut bw)
+    let buf: std.bytes.Bytes = bw_into_bytes(move bw)
+    out.push_bytes(buf.view_of())
+}
+
+/// Encode `data` (`len >= 4`) as 4 concatenated Huffman streams preceded by the 6-byte jump table.
+priv fn huff_enc_4streams(t: HuffEncTable, data: [u8], mut out: std.bytes.Bytes) -> () fails { ZstdError } {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        fail .InvalidLiteralsHeader
+    }
+    let split: u64 = (n + 3u64) / 4u64
+    let jump_pos: u64 = out.len()
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+
+    let p1: u64 = out.len()
+    huff_enc_stream(t, data[0u64..split], mut out)
+    let s1: u64 = out.len() - p1
+
+    let p2: u64 = out.len()
+    huff_enc_stream(t, data[split..split * 2u64], mut out)
+    let s2: u64 = out.len() - p2
+
+    let p3: u64 = out.len()
+    huff_enc_stream(t, data[split * 2u64..split * 3u64], mut out)
+    let s3: u64 = out.len() - p3
+
+    huff_enc_stream(t, data[split * 3u64..n], mut out)
+
+    if s1 > 65535u64 || s2 > 65535u64 || s3 > 65535u64 {
+        fail .InvalidLiteralsHeader
+    }
+    out.put_u16_le(jump_pos, s1.to_u16())
+    out.put_u16_le(jump_pos + 2u64, s2.to_u16())
+    out.put_u16_le(jump_pos + 4u64, s3.to_u16())
+}

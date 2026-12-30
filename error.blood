@@ -1,0 +1,59 @@
+/// Structured error types for RFC 8878 Zstandard decoding, encoding, and dictionary parsing.
+namespace zstd
+
+/// Error returned when decoding, encoding, inspecting, or loading a Zstandard frame or dictionary fails.
+@derive(Copy, Eq, Show)
+pub enum ZstdError {
+    /// Input ended before a required header, table, block body, or checksum finished.
+    UnexpectedEof,
+    /// Frame did not begin with the Zstandard magic (`0xFD2FB528`) or a skippable frame magic (`0x184D2A50..=0x184D2A5F`).
+    InvalidMagic { magic: u32 },
+    /// Frame header descriptor or sequence compression modes had a reserved bit set.
+    ReservedBitSet,
+    /// Declared window size is below the RFC 8878 minimum of 1024 bytes.
+    WindowTooSmall { window_size: u64 },
+    /// Declared window size exceeds either the RFC 8878 limit or the configured `DecodeLimits.max_window_size`.
+    WindowTooLarge { window_size: u64, limit: u64 },
+    /// Decompressed output would exceed the configured `DecodeLimits.max_output_size`.
+    OutputLimitExceeded { size: u64, limit: u64 },
+    /// Block header or decoded block output exceeded `Block_Maximum_Size` (`min(window_size, 128 KiB)`).
+    BlockSizeTooLarge { size: u32, max: u32 },
+    /// Encountered reserved block type (`3`).
+    ReservedBlockType,
+    /// Literals section header is malformed or truncated.
+    InvalidLiteralsHeader,
+    /// Huffman weights table is malformed, exceeds 11 bits, or fails Kraft-sum validation.
+    InvalidHuffmanTable,
+    /// Treeless literals block requested a previous Huffman table when none was available.
+    MissingHuffmanTable,
+    /// Huffman-compressed literals bitstream is truncated, has bad sentinel padding, or mismatched byte count.
+    CorruptLiteralsStream,
+    /// Sequences section header is malformed or truncated.
+    InvalidSequencesHeader,
+    /// FSE distribution table header is malformed, exceeds max accuracy log, or probabilities do not sum to table size.
+    InvalidFseTable,
+    /// Repeat mode requested a previous FSE table when none was available.
+    MissingFseTable,
+    /// Sequences bitstream is truncated, has bad sentinel padding, invalid codes, or trailing unread bits.
+    CorruptSequencesStream,
+    /// Match offset is zero, exceeds the available output/dictionary history, or exceeds the frame window.
+    InvalidOffset { offset: u64 },
+    /// Match length or literal length overflows the block or literals buffer.
+    InvalidMatchLength,
+    /// Actual decompressed byte count of a frame did not match its header `Frame_Content_Size`.
+    FrameContentSizeMismatch { expected: u64, actual: u64 },
+    /// Low 32 bits of XXH64(seed = 0) over the decompressed frame did not match the trailing checksum.
+    ChecksumMismatch { expected: u32, actual: u32 },
+    /// Frame required a different dictionary ID than the dictionary provided.
+    DictionaryIdMismatch { expected: u32, actual: u32 },
+    /// Frame specified a non-zero dictionary ID but no dictionary was supplied.
+    MissingDictionary { dict_id: u32 },
+    /// Formatted Zstandard dictionary is truncated or has invalid magic or tables.
+    InvalidDictionary,
+    /// Skippable frame payload extends past the end of the input buffer.
+    InvalidSkippableFrame,
+    /// Invalid compression options (e.g. unsupported `window_log` or skippable frame variant).
+    InvalidOptions,
+    /// Input contained more concatenated frames than permitted by `DecodeLimits.max_frames`.
+    TooManyFrames { limit: u64 },
+}

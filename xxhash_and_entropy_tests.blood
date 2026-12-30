@@ -1,0 +1,226 @@
+/// Unit tests for XXH64 (official Cyan4973 test vectors + streaming parity), bit I/O,
+/// FSE predefined/custom/interleaved tables, and Huff0 canonical length-limited Huffman coding.
+namespace zstd
+
+priv fn hex_bytes(hex: str) -> Vec<u8> fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(hex)?
+    b.into_vec()
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Official xxHash64 sanity buffer generator (`byteGen = PRIME32_1`, `byteGen *= PRIME64_1`).
+@overflow(wrap)
+priv fn xxh_sanity_buffer(len: u64) -> Vec<u8> {
+    let byte_gen: u64 = 0x9E37_79B1u64
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(((byte_gen >> 56u64) & 0xFFu64).to_u8())
+        byte_gen = byte_gen * XXH_PRIME64_1
+        i += 1u64
+    }
+    move out
+}
+
+test "xxh64 official test vectors" {
+    // Official Cyan4973 xxHash64 test vectors (seed = 0 and seed = PRIME32_1 = 0x9E3779B1).
+    let prime_seed: u64 = 0x9E37_79B1u64
+    let empty: [u8; 0] = []
+    assert xxh64(empty, 0u64) == 0xEF46_DB37_51D8_E999u64
+    assert xxh64(empty, prime_seed) == 0xAC75_FDA2_929B_17EFu64
+
+    let b1: Vec<u8> = xxh_sanity_buffer(1u64)
+    assert xxh64(b1.view_of(), 0u64) == 0xE934_A84A_DB05_2768u64
+    assert xxh64(b1.view_of(), prime_seed) == 0x5014_6076_43A9_B4C3u64
+
+    let b14: Vec<u8> = xxh_sanity_buffer(14u64)
+    assert xxh64(b14.view_of(), 0u64) == 0xB89B_3598_E0BD_0A0Au64
+    assert xxh64(b14.view_of(), prime_seed) == 0x9BB5_720D_90B3_D7F1u64
+
+    let b222: Vec<u8> = xxh_sanity_buffer(222u64)
+    assert xxh64(b222.view_of(), 0u64) == 0x06CC_5BD9_30BC_EC3Au64
+    assert xxh64(b222.view_of(), prime_seed) == 0x0B10_5469_DF89_AF66u64
+
+    // Known ASCII vectors verified against reference xxhash64 and official zstd frame checksums.
+    assert xxh64(str_bytes("abc").view_of(), 0u64) == 0x44BC_2CF5_AD77_0999u64
+    assert xxh64(str_bytes("abcdefghijklmnopqrstuvwxyz").view_of(), 0u64) == 0xCFE1_F278_FA89_835Cu64
+    assert zstd_checksum(str_bytes("abcdefghijklmnopqrstuvwxy\n").view_of()) == 0xBA9B_BB06u32
+}
+
+test "xxh64 streaming matches one-shot across chunk sizes" {
+    let buf: Vec<u8> = xxh_sanity_buffer(257u64)
+    let want0: u64 = xxh64(buf.view_of(), 0u64)
+    let want1: u64 = xxh64(buf.view_of(), 0x1234_5678_9ABC_DEF0u64)
+
+    let chunk_sizes: [u64; 9] = [1u64, 2u64, 3u64, 7u64, 15u64, 31u64, 32u64, 33u64, 64u64]
+    for cs in chunk_sizes {
+        let h0: Xxh64Hasher = Xxh64Hasher.new(0u64)
+        let h1: Xxh64Hasher = Xxh64Hasher.new(0x1234_5678_9ABC_DEF0u64)
+        let pos: u64 = 0u64
+        while pos < buf.len() {
+            let end: u64 = if pos + cs < buf.len() { pos + cs } else { buf.len() }
+            h0.update(buf.view_of()[pos..end])
+            h1.update(buf.view_of()[pos..end])
+            pos = end
+        }
+        assert h0.finish() == want0
+        assert h1.finish() == want1
+    }
+}
+
+test "reverse bit reader and bit writer roundtrip" {
+    // Matches ruzstd bit_reader_reverse unit test.
+    let raw: [u8; 2] = [0b1010_1010u8, 0b0101_0101u8]
+    let br: ReverseBitReader = rbr_new(raw)
+    assert rbr_get_bits(mut br, raw, 1u8) == 0u64
+    assert rbr_get_bits(mut br, raw, 1u8) == 1u64
+    assert rbr_get_bits(mut br, raw, 1u8) == 0u64
+    assert rbr_get_bits(mut br, raw, 4u8) == 0b1010u64
+    assert rbr_get_bits(mut br, raw, 4u8) == 0b1101u64
+    assert rbr_get_bits(mut br, raw, 4u8) == 0b0101u64
+    assert rbr_get_bits(mut br, raw, 4u8) == 0b0000u64
+    assert rbr_get_bits(mut br, raw, 4u8) == 0b0000u64
+    assert rbr_bits_remaining(br) == -7i64
+
+    // BitWriter -> ReverseBitReader roundtrip with sentinel across varying bit widths.
+    let bw: BitWriter = bw_with_capacity(32u64)
+    bw_write_bits(mut bw, 0x15u64, 5u8)
+    bw_write_bits(mut bw, 0x3FFu64, 10u8)
+    bw_write_bits(mut bw, 0x12345u64, 17u8)
+    bw_write_bits(mut bw, 0x7u64, 3u8)
+    bw_write_bits(mut bw, 0xABCDE1u64, 24u8)
+    bw_finish_sentinel(mut bw)
+    let buf: std.bytes.Bytes = bw_into_bytes(move bw)
+    let sl: [u8] = buf.view_of()
+
+    let rr: ReverseBitReader = rbr_new(sl)
+    rbr_skip_sentinel(mut rr, sl)?
+    assert rbr_get_bits(mut rr, sl, 24u8) == 0xABCDE1u64
+    assert rbr_get_bits(mut rr, sl, 3u8) == 0x7u64
+    let (v1, v2, v3) = rbr_get_bits_triple(mut rr, sl, 17u8, 10u8, 5u8)
+    assert v1 == 0x12345u64
+    assert v2 == 0x3FFu64
+    assert v3 == 0x15u64
+    assert rbr_bits_remaining(rr) == 0i64
+}
+
+test "predefined fse tables match RFC 8878 Appendix A" {
+    let ll: FseTable = predefined_ll_table()?
+    assert ll.decode.len() == 64u64
+    assert ll.accuracy_log == 6u8
+    // Spot-check exact RFC 8878 Table A.1 / ruzstd test_ll_default entries.
+    assert ll.decode[0u64] == FseEntry { baseline: 0u16, num_bits: 4u8, symbol: 0u8 }
+    assert ll.decode[19u64] == FseEntry { baseline: 0u16, num_bits: 6u8, symbol: 27u8 }
+    assert ll.decode[39u64] == FseEntry { baseline: 16u16, num_bits: 4u8, symbol: 25u8 }
+    assert ll.decode[59u64] == FseEntry { baseline: 32u16, num_bits: 5u8, symbol: 24u8 }
+    assert ll.decode[60u64] == FseEntry { baseline: 0u16, num_bits: 6u8, symbol: 35u8 }
+
+    let ml: FseTable = predefined_ml_table()?
+    assert ml.decode.len() == 64u64
+    assert ml.accuracy_log == 6u8
+
+    let of: FseTable = predefined_of_table()?
+    assert of.decode.len() == 32u64
+    assert of.accuracy_log == 5u8
+}
+
+test "fse header serialization and interleaved stream roundtrip" {
+    let lengths: [u64; 10] = [2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 16u64, 17u64, 32u64, 65u64]
+    for n in lengths {
+        let data: Vec<u8> = Vec.with_capacity_u8(n)
+        let counts: [u32; 16] = [0u32; 16]
+        let i: u64 = 0u64
+        while i < n {
+            let sym: u8 = ((i * 3u64 + 1u64) % 7u64).to_u8()
+            data.push(sym)
+            counts[sym.to_u64()] += 1u32
+            i += 1u64
+        }
+        let enc: FseEncTable = build_fse_enc_from_counts(counts, 6u8, true)?
+        let encoded: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_fse_interleaved(enc, data.view_of(), mut encoded)
+
+        let raw: [u8] = encoded.view_of()
+        let (dec_tbl, hdr_len) = read_fse_table(raw, 15u8, 6u8)?
+        let stream: [u8] = raw[hdr_len..raw.len()]
+        let br: ReverseBitReader = rbr_new(stream)
+        rbr_skip_sentinel(mut br, stream)?
+        let acc: u8 = dec_tbl.accuracy_log
+        let s1: u64 = rbr_get_bits(mut br, stream, acc)
+        let s2: u64 = rbr_get_bits(mut br, stream, acc)
+        let decoded: Vec<u8> = Vec.with_capacity_u8(n)
+        loop {
+            let e1: FseEntry = dec_tbl.decode[s1]
+            decoded.push(e1.symbol)
+            s1 = e1.baseline.to_u64() + rbr_get_bits(mut br, stream, e1.num_bits)
+            if rbr_bits_remaining(br) < 0i64 {
+                decoded.push(dec_tbl.decode[s2].symbol)
+                break
+            }
+            let e2: FseEntry = dec_tbl.decode[s2]
+            decoded.push(e2.symbol)
+            s2 = e2.baseline.to_u64() + rbr_get_bits(mut br, stream, e2.num_bits)
+            if rbr_bits_remaining(br) < 0i64 {
+                decoded.push(dec_tbl.decode[s1].symbol)
+                break
+            }
+        }
+        assert decoded == data
+    }
+}
+
+test "huffman length-limited 11-bit canonical encoder and decoder" {
+    // Fibonacci-like extreme skew that would exceed 11 bits without length limiting (18 symbols!).
+    let counts: [u32; 256] = [0u32; 256]
+    let fib_a: u32 = 1u32
+    let fib_b: u32 = 1u32
+    let k: u64 = 0u64
+    while k < 18u64 {
+        counts[k * 7u64] = fib_a
+        let nxt: u32 = fib_a + fib_b
+        fib_a = fib_b
+        fib_b = nxt
+        k += 1u64
+    }
+    let enc: HuffEncTable = build_huff_enc_from_counts(counts)?
+    assert enc.max_bits <= 11u8
+
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    huff_enc_write_header(enc, mut hdr)?
+    let (dec, used) = read_huffman_table(hdr.view_of())?
+    assert used == hdr.len()
+    assert dec.max_num_bits == enc.max_bits
+
+    // Encode and decode a 400-byte payload covering all 18 symbols (both 1-stream and 4-stream).
+    let payload: Vec<u8> = Vec.with_capacity_u8(400u64)
+    let i: u64 = 0u64
+    while i < 400u64 {
+        let sym: u8 = (((i * 5u64) % 18u64) * 7u64).to_u8()
+        payload.push(sym)
+        i += 1u64
+    }
+
+    let s1: std.bytes.Bytes = std.bytes.Bytes.new()
+    huff_enc_stream(enc, payload.view_of(), mut s1)
+    let out1: std.bytes.Bytes = std.bytes.Bytes.new()
+    decode_huffman_stream(dec, s1.view_of(), mut out1, payload.len())?
+    assert out1.into_vec() == payload
+
+    let s4: std.bytes.Bytes = std.bytes.Bytes.new()
+    huff_enc_4streams(enc, payload.view_of(), mut s4)?
+    let raw4: [u8] = s4.view_of()
+    let j1: u64 = read_u16_le(raw4, 0u64).to_u64()
+    let j2: u64 = j1 + read_u16_le(raw4, 2u64).to_u64()
+    let j3: u64 = j2 + read_u16_le(raw4, 4u64).to_u64()
+    let body4: [u8] = raw4[6u64..raw4.len()]
+    let out4: std.bytes.Bytes = std.bytes.Bytes.new()
+    decode_huffman_stream(dec, body4[0u64..j1], mut out4, payload.len())?
+    decode_huffman_stream(dec, body4[j1..j2], mut out4, payload.len())?
+    decode_huffman_stream(dec, body4[j2..j3], mut out4, payload.len())?
+    decode_huffman_stream(dec, body4[j3..body4.len()], mut out4, payload.len())?
+    assert out4.into_vec() == payload
+}

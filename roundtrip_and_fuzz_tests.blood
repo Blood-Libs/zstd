@@ -1,0 +1,376 @@
+/// Comprehensive encoder-decoder roundtrip, multi-block, dictionary, skippable frame,
+/// anti-zip-bomb limit, error-handling, and adversarial fuzzing tests.
+namespace zstd
+
+@overflow(wrap)
+priv fn pseudo_random_bytes(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    let st: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    let i: u64 = 0u64
+    while i < len {
+        st = st * 6364136223846793005u64 + 1442695040888963407u64
+        out.push(((st >> 33u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    move out
+}
+
+priv fn repetitive_json_payload(records: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(records * 96u64)
+    b.push_str("[")
+    let i: u64 = 0u64
+    while i < records {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str("{\"id\":")
+        b.push_u64(i)
+        b.push_str(",\"service\":\"blood-zstd\",\"status\":\"ok\",\"region\":\"us-east-1\",\"latency_ms\":")
+        b.push_u64((i * 7u64) % 97u64)
+        b.push_str("}")
+        i += 1u64
+    }
+    b.push_str("]")
+    b.into_vec()
+}
+
+test "roundtrip empty tiny and FCS boundary lengths" {
+    let sizes: [u64; 14] = [
+        0u64, 1u64, 2u64, 3u64, 4u64, 15u64, 31u64, 32u64,
+        64u64, 255u64, 256u64, 257u64, 1024u64, 4096u64,
+    ]
+    for sz in sizes {
+        let data: Vec<u8> = pseudo_random_bytes(sz, sz + 11u64)
+        let compressed: Vec<u8> = compress(data.view_of())
+        let decoded: Vec<u8> = decompress(compressed.view_of())?
+        assert decoded == data
+
+        // Inspect header metadata matches.
+        let info: FrameInfo = inspect_frame(compressed.view_of())?
+        match info {
+            .Zstd(hdr) => {
+                assert hdr.content_size == .Some(sz)
+                assert hdr.has_checksum
+            }
+            .Skippable { .. } => assert false,
+        }
+    }
+
+    // Exercise 2-byte -> 4-byte FCS transition at 65791 / 65792 bytes with repetitive data.
+    let b1: Vec<u8> = Vec.filled<u8>(65791u64, 0x41u8)
+    let c1: Vec<u8> = compress(b1.view_of())
+    assert c1.len() < 32u64
+    assert decompress(c1.view_of())? == b1
+
+    let b2: Vec<u8> = Vec.filled<u8>(65792u64, 0x42u8)
+    let c2: Vec<u8> = compress(b2.view_of())
+    assert c2.len() < 32u64
+    assert decompress(c2.view_of())? == b2
+}
+
+test "roundtrip genuine compression ratio on structured JSON and text" {
+    let json: Vec<u8> = repetitive_json_payload(120u64)
+    assert json.len() > 9000u64
+
+    let levels: [u8; 5] = [0u8, 1u8, 3u8, 5u8, 9u8]
+    for lvl in levels {
+        let opts: CompressOptions = CompressOptions {
+            level: lvl,
+            checksum: true,
+            dict_id: .None,
+            single_segment: true,
+            window_log: 17u8,
+        }
+        let z: Vec<u8> = compress_with_options(json.view_of(), opts)?
+        let out: Vec<u8> = decompress(z.view_of())?
+        assert out == json
+        if lvl > 0u8 {
+            // Must achieve genuine high compression (< 20% of original size).
+            assert z.len() * 5u64 < json.len()
+        }
+    }
+
+    // Also test non-single-segment framing with explicit window_log (10, 14, 17) and checksum=false.
+    let wlogs: [u8; 3] = [10u8, 14u8, 17u8]
+    for wl in wlogs {
+        let opts: CompressOptions = CompressOptions {
+            level: 3u8,
+            checksum: wl == 14u8,
+            dict_id: .None,
+            single_segment: false,
+            window_log: wl,
+        }
+        let z: Vec<u8> = compress_with_options(json.view_of(), opts)?
+        let out: Vec<u8> = decompress(z.view_of())?
+        assert out == json
+        assert z.len() * 3u64 < json.len()
+    }
+}
+
+test "roundtrip multi-block >128KiB mixing compressed raw and RLE blocks" {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280000u64)
+    // Block 1 (~100 KiB): structured repetitive JSON (Compressed block + Huffman + FSE).
+    let j1: Vec<u8> = repetitive_json_payload(1100u64)
+    payload.push_bytes(j1.view_of())
+    // Middle section (~70 KiB): incompressible pseudo-random bytes (triggers Raw fallback mid-frame).
+    let rnd: Vec<u8> = pseudo_random_bytes(70000u64, 0xCAFEu64)
+    payload.push_bytes(rnd.view_of())
+    // Next section (131072 B): uniform byte (triggers RLE block).
+    let cur: u64 = payload.len()
+    payload.resize(cur + 131072u64, 0x7Au8)
+    // Final section (~30 KiB): structured JSON again (exercises Repeat FSE & Treeless Huffman after Raw+RLE!).
+    let j2: Vec<u8> = repetitive_json_payload(350u64)
+    payload.push_bytes(j2.view_of())
+
+    let raw: Vec<u8> = payload.into_vec()
+    assert raw.len() > 300000u64
+
+    let z: Vec<u8> = compress(raw.view_of())
+    assert z.len() < raw.len() / 2u64
+    let decoded: Vec<u8> = decompress(z.view_of())?
+    assert decoded == raw
+}
+
+test "roundtrip overlapping matches and repeat offsets including ll == 0" {
+    // Periodic patterns with periods 1, 2, 3, 5, 7, 13 exercise overlapping copy_match and repeat offsets.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let periods: [u64; 6] = [1u64, 2u64, 3u64, 5u64, 7u64, 13u64]
+    for p in periods {
+        let i: u64 = 0u64
+        while i < 600u64 {
+            buf.push_byte(((i % p) + 65u64).to_u8())
+            i += 1u64
+        }
+        buf.push_str("|SEP|")
+    }
+    let data: Vec<u8> = buf.into_vec()
+    let z: Vec<u8> = compress(data.view_of())
+    assert z.len() < 400u64
+    let out: Vec<u8> = decompress(z.view_of())?
+    assert out == data
+}
+
+test "multi-frame concatenation and skippable frames" {
+    let f1: Vec<u8> = compress(std.bytes.of_str("first frame payload repeated repeated repeated").view_of())
+    let sk0: Vec<u8> = write_skippable_frame(std.bytes.of_str("metadata-0").view_of(), 0u8)?
+    let f2: Vec<u8> = compress(std.bytes.of_str(" second frame payload!").view_of())
+    let sk15: Vec<u8> = write_skippable_frame(std.bytes.of_str("trailer-15").view_of(), 15u8)?
+    let empty_f: Vec<u8> = compress(std.bytes.of_str("").view_of())
+
+    let info_sk: FrameInfo = inspect_frame(sk0.view_of())?
+    assert info_sk == FrameInfo.Skippable { magic: 0x184D_2A50u32, payload_size: 10u32 }
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_bytes(sk0.view_of())
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(empty_f.view_of())
+    stream.push_bytes(sk15.view_of())
+    stream.push_bytes(f2.view_of())
+    stream.push_bytes(sk0.view_of())
+
+    let out: Vec<u8> = decompress(stream.view_of())?
+    let expected: Vec<u8> = std.bytes.of_str("first frame payload repeated repeated repeated second frame payload!")
+    assert out == expected
+
+    // Skippable-only stream decodes to empty output.
+    let sk_only: Vec<u8> = decompress(sk15.view_of())?
+    assert sk_only.is_empty()
+
+    // Invalid skippable variant >= 16 fails.
+    let bad_var = try { write_skippable_frame(std.bytes.of_str("x").view_of(), 16u8)? }
+    assert bad_var is .Err(.InvalidOptions)
+}
+
+test "raw dictionary compression decompression and ID mismatch checks" {
+    let dict_bytes: Vec<u8> = repetitive_json_payload(40u64)
+    let dict: Dictionary = Dictionary.from_raw_with_id(0x1122_3344u32, dict_bytes.view_of())
+
+    let sample: Vec<u8> = std.bytes.of_str(
+        "{\"id\":999,\"service\":\"blood-zstd\",\"status\":\"ok\",\"region\":\"us-east-1\",\"latency_ms\":42}",
+    )
+    let opts: CompressOptions = CompressOptions.default()
+    let z_plain: Vec<u8> = compress_with_options(sample.view_of(), opts)?
+    let z_dict: Vec<u8> = compress_with_dict(sample.view_of(), dict, opts)?
+
+    // Dictionary frame must shrink noticeably compared to standalone frame.
+    assert z_dict.len() < z_plain.len()
+
+    let decoded: Vec<u8> = decompress_with_dict(z_dict.view_of(), dict)?
+    assert decoded == sample
+
+    // Decompressing without dictionary must fail with MissingDictionary.
+    let no_dict = try { decompress(z_dict.view_of())? }
+    assert no_dict is .Err(.MissingDictionary { dict_id: 0x1122_3344u32 })
+
+    // Wrong dictionary ID must fail with DictionaryIdMismatch.
+    let wrong_dict: Dictionary = Dictionary.from_raw_with_id(0x9988_7766u32, dict_bytes.view_of())
+    let mismatch = try { decompress_with_dict(z_dict.view_of(), wrong_dict)? }
+    assert mismatch is .Err(.DictionaryIdMismatch { expected: 0x1122_3344u32, actual: 0x9988_7766u32 })
+}
+
+test "anti-zip-bomb limits and error handling" {
+    // RLE zip-bomb: 100 KiB of zeros compressed to ~13 bytes.
+    let big: Vec<u8> = Vec.filled<u8>(100000u64, 0u8)
+    let z_big: Vec<u8> = compress(big.view_of())
+    assert z_big.len() < 32u64
+
+    let tight: DecodeLimits = DecodeLimits.with_max_output(1024u64)
+    let res = try { decompress_with_limits(z_big.view_of(), tight)? }
+    assert res is .Err(.OutputLimitExceeded { .. })
+
+    // Checksum corruption detection.
+    let sample: Vec<u8> = std.bytes.of_str("check this integrity please!")
+    let z: Vec<u8> = compress(sample.view_of())
+    let bad: Vec<u8> = z.clone()
+    let last_idx: u64 = bad.len() - 1u64
+    bad[last_idx] = bad[last_idx] ^ 0x01u8
+    let bad_sum = try { decompress(bad.view_of())? }
+    assert bad_sum is .Err(.ChecksumMismatch { .. })
+
+    // Truncated at every prefix must fail cleanly without trapping.
+    let p: u64 = 0u64
+    while p < z.len() {
+        let tr = try { decompress(z.view_of()[0u64..p])? }
+        assert tr.is_err()
+        p += 1u64
+    }
+
+    // Bad magic.
+    let bad_magic: [u8; 8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0u8, 0u8, 0u8, 0u8]
+    let bm = try { decompress(bad_magic)? }
+    assert bm is .Err(.InvalidMagic { .. })
+
+    // Reserved bit set in FHD (bit 3).
+    let res_bit: Vec<u8> = z.clone()
+    res_bit[4u64] = res_bit[4u64] | 0x08u8
+    let rb = try { decompress(res_bit.view_of())? }
+    assert rb is .Err(.ReservedBitSet)
+
+    // Too many concatenated frames limit.
+    let one_frame: Vec<u8> = compress(std.bytes.of_str("a").view_of())
+    let many: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 5u64 {
+        many.push_bytes(one_frame.view_of())
+        k += 1u64
+    }
+    let lim_frames: DecodeLimits = DecodeLimits {
+        max_output_size: 1024u64,
+        max_window_size: 65536u64,
+        max_frames: 3u64,
+    }
+    let tf = try { decompress_with_limits(many.view_of(), lim_frames)? }
+    assert tf is .Err(.TooManyFrames { limit: 3u64 })
+}
+
+test "fuzz arbitrary bytes never trap decoder" (seed: u64, mut t: std.Tape) {
+    let lim: DecodeLimits = DecodeLimits {
+        max_output_size: 65536u64,
+        max_window_size: 65536u64,
+        max_frames: 16u64,
+    }
+    let n: u64 = t.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n + 6u64)
+    // Half the time prepend valid Zstd magic so fuzzing penetrates deep into block/FSE/Huffman decoding.
+    if t.pick(2u64) == 0u64 {
+        buf.push(0x28u8)
+        buf.push(0xB5u8)
+        buf.push(0x2Fu8)
+        buf.push(0xFDu8)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let _ = try { decompress_with_limits(buf.view_of(), lim)? }
+    let _ = try { Dictionary.from_formatted(buf.view_of())? }
+}
+
+test "fuzz roundtrip random structured payloads" (seed: u64, mut t: std.Tape) {
+    let len: u64 = t.pick(2048u64)
+    let mode: u64 = t.pick(4u64)
+    let data: Vec<u8> = Vec.with_capacity_u8(len)
+    if mode == 0u64 {
+        // Low-entropy small alphabet (triggers Huffman + LZ77 + repeat offsets).
+        let alpha: u64 = 2u64 + t.pick(12u64)
+        let i: u64 = 0u64
+        while i < len {
+            data.push((65u64 + t.pick(alpha)).to_u8())
+            i += 1u64
+        }
+    } else if mode == 1u64 {
+        // Uniform / RLE runs.
+        let pos: u64 = 0u64
+        while pos < len {
+            let b: u8 = t.pick(256u64).to_u8()
+            let run: u64 = 1u64 + t.pick(64u64)
+            let k: u64 = 0u64
+            while k < run && pos < len {
+                data.push(b)
+                pos += 1u64
+                k += 1u64
+            }
+        }
+    } else if mode == 2u64 {
+        // Repetitive motif chunks.
+        let mlen: u64 = 1u64 + t.pick(20u64)
+        let motif: Vec<u8> = Vec.with_capacity_u8(mlen)
+        let j: u64 = 0u64
+        while j < mlen {
+            motif.push(t.pick(256u64).to_u8())
+            j += 1u64
+        }
+        let i: u64 = 0u64
+        while i < len {
+            if t.pick(16u64) == 0u64 {
+                data.push(t.pick(256u64).to_u8())
+            } else {
+                data.push(motif[i % mlen])
+            }
+            i += 1u64
+        }
+    } else {
+        // High-entropy random bytes.
+        let i: u64 = 0u64
+        while i < len {
+            data.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+    }
+
+    let level: u8 = match t.pick(4u64) {
+        0u64 => 0u8,
+        1u64 => 1u8,
+        2u64 => 3u8,
+        _ => 5u8,
+    }
+    let opts: CompressOptions = CompressOptions {
+        level,
+        checksum: t.pick(2u64) == 0u64,
+        dict_id: .None,
+        single_segment: t.pick(2u64) == 0u64,
+        window_log: (10u64 + t.pick(8u64)).to_u8(),
+    }
+    let compressed: Vec<u8> = compress_with_options(data.view_of(), opts)?
+    let decoded: Vec<u8> = decompress(compressed.view_of())?
+    assert decoded == data
+}
+
+test "fuzz mutated valid frames never trap" (seed: u64, mut t: std.Tape) {
+    let lim: DecodeLimits = DecodeLimits {
+        max_output_size: 65536u64,
+        max_window_size: 65536u64,
+        max_frames: 16u64,
+    }
+    let payload: Vec<u8> = repetitive_json_payload(4u64 + t.pick(8u64))
+    let z: Vec<u8> = compress(payload.view_of())
+    let mutations: u64 = 1u64 + t.pick(4u64)
+    let m: u64 = 0u64
+    while m < mutations && !z.is_empty() {
+        let idx: u64 = t.pick(z.len())
+        z[idx] = z[idx] ^ (1u8 + t.pick(255u64).to_u8())
+        m += 1u64
+    }
+    let _ = try { decompress_with_limits(z.view_of(), lim)? }
+}

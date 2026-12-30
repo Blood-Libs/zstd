@@ -1,0 +1,278 @@
+/// RFC 8878 frame header, skippable frame, block header, limits, and frame inspection.
+namespace zstd
+
+/// Standard Zstandard frame magic number (`0xFD2FB528`, LE bytes `[0x28, 0xB5, 0x2F, 0xFD]`).
+pub const ZSTD_MAGIC: u32 = 0xFD2F_B528u32
+
+/// Base magic number for RFC 8878 skippable frames (`0x184D2A50..=0x184D2A5F`).
+pub const SKIPPABLE_MAGIC_BASE: u32 = 0x184D_2A50u32
+priv const SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0u32
+
+/// RFC 8878 maximum uncompressed/compressed block size (128 KiB).
+pub const MAX_BLOCK_SIZE: u32 = 131072u32
+
+/// RFC 8878 minimum non-single-segment window size (1 KiB).
+pub const MIN_WINDOW_SIZE: u64 = 1024u64
+
+/// RFC 8878 specification maximum window size (3.75 TiB).
+pub const SPEC_MAX_WINDOW_SIZE: u64 = (1u64 << 41u64) + 7u64 * (1u64 << 38u64)
+
+/// Default safety limit on frame window size (128 MiB, mirroring `ZSTD_d_windowLogMax` = 27).
+pub const DEFAULT_MAX_WINDOW_SIZE: u64 = 134217728u64
+
+/// Default safety limit on total decompressed output size (256 MiB, anti-zip-bomb guard).
+pub const DEFAULT_MAX_OUTPUT_SIZE: u64 = 268435456u64
+
+/// Default safety limit on concatenated frames in a single buffer.
+pub const DEFAULT_MAX_FRAMES: u64 = 4096u64
+
+/// Safety bounds enforced during decompression to defend against zip bombs and excessive memory allocation.
+@derive(Copy, Eq, Show)
+pub struct DecodeLimits {
+    /// Maximum total decompressed output bytes allowed across all frames.
+    pub max_output_size: u64 = DEFAULT_MAX_OUTPUT_SIZE,
+    /// Maximum declared window size allowed in any frame header.
+    pub max_window_size: u64 = DEFAULT_MAX_WINDOW_SIZE,
+    /// Maximum number of frames (including skippable frames) allowed in one stream.
+    pub max_frames: u64 = DEFAULT_MAX_FRAMES,
+}
+
+/// Default conservative `DecodeLimits` (`256 MiB` max output, `128 MiB` max window, `4096` max frames).
+pub fn DecodeLimits.default() -> DecodeLimits {
+    DecodeLimits {
+        max_output_size: DEFAULT_MAX_OUTPUT_SIZE,
+        max_window_size: DEFAULT_MAX_WINDOW_SIZE,
+        max_frames: DEFAULT_MAX_FRAMES,
+    }
+}
+
+/// Construct `DecodeLimits` with a custom output size cap and matching default window/frame caps.
+pub fn DecodeLimits.with_max_output(max_output_size: u64) -> DecodeLimits {
+    DecodeLimits {
+        max_output_size,
+        max_window_size: DEFAULT_MAX_WINDOW_SIZE,
+        max_frames: DEFAULT_MAX_FRAMES,
+    }
+}
+
+/// Kind of block inside a Zstandard frame (RFC 8878 §3.1.1.2).
+@derive(Copy, Eq, Show)
+pub enum BlockType {
+    Raw,
+    Rle,
+    Compressed,
+}
+
+/// Parsed 3-byte Zstandard block header.
+@derive(Copy, Eq, Show)
+pub struct BlockHeader {
+    pub last_block: bool,
+    pub block_type: BlockType,
+    pub block_size: u32,
+}
+
+/// Parsed RFC 8878 Zstandard frame header.
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub window_size: u64,
+    pub content_size: Option<u64>,
+    pub dict_id: Option<u32>,
+    pub has_checksum: bool,
+    pub single_segment: bool,
+    pub header_bytes: u64,
+}
+
+/// Summary returned by `inspect_frame` for the first frame in a buffer.
+@derive(Copy, Eq, Show)
+pub enum FrameInfo {
+    /// Standard Zstandard data frame with its parsed header metadata.
+    Zstd(FrameHeader),
+    /// RFC 8878 skippable frame (`magic` in `0x184D2A50..=0x184D2A5F`, `payload_size` bytes after the 8-byte header).
+    Skippable { magic: u32, payload_size: u32 },
+}
+
+/// Check whether `magic` is an RFC 8878 skippable frame magic (`0x184D2A50..=0x184D2A5F`).
+@inline
+pub fn is_skippable_magic(magic: u32) -> bool {
+    (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE
+}
+
+/// Inspect the leading frame (standard Zstd or skippable) at byte offset `0` without decompressing.
+pub fn inspect_frame(data: [u8]) -> FrameInfo fails { ZstdError } {
+    if data.len() < 4u64 {
+        fail .UnexpectedEof
+    }
+    let magic: u32 = read_u32_le(data, 0u64)
+    if is_skippable_magic(magic) {
+        if data.len() < 8u64 {
+            fail .UnexpectedEof
+        }
+        let payload_size: u32 = read_u32_le(data, 4u64)
+        return .Skippable { magic, payload_size }
+    }
+    let (hdr, _) = parse_frame_header(data, 0u64, SPEC_MAX_WINDOW_SIZE)?
+    .Zstd(hdr)
+}
+
+/// Parse a standard Zstandard frame header starting at `data[pos..]`, validating window limits.
+/// Returns `(FrameHeader, new_pos)`.
+priv fn parse_frame_header(data: [u8], pos: u64, max_window_size: u64) -> (FrameHeader, u64) fails { ZstdError } {
+    let n: u64 = data.len()
+    if n < pos || n - pos < 5u64 {
+        fail .UnexpectedEof
+    }
+    let magic: u32 = read_u32_le(data, pos)
+    if magic != ZSTD_MAGIC {
+        fail .InvalidMagic { magic }
+    }
+    let cur: u64 = pos + 4u64
+    let fhd: u8 = data[cur]
+    cur += 1u64
+
+    // RFC 8878 §3.1.1.1.1.1: Reserved bit (bit 3) MUST be zero.
+    if ((fhd >> 3u8) & 1u8) != 0u8 {
+        fail .ReservedBitSet
+    }
+    let fcs_flag: u8 = fhd >> 6u8
+    let single_segment: bool = ((fhd >> 5u8) & 1u8) != 0u8
+    let has_checksum: bool = ((fhd >> 2u8) & 1u8) != 0u8
+    let dict_flag: u8 = fhd & 3u8
+
+    let win_desc: u8 = 0u8
+    if !single_segment {
+        if cur >= n {
+            fail .UnexpectedEof
+        }
+        win_desc = data[cur]
+        cur += 1u64
+    }
+
+    let dict_bytes: u64 = match dict_flag {
+        0u8 => 0u64,
+        1u8 => 1u64,
+        2u8 => 2u64,
+        _ => 4u64,
+    }
+    let dict_id: Option<u32> = .None
+    if dict_bytes > 0u64 {
+        if n - cur < dict_bytes {
+            fail .UnexpectedEof
+        }
+        let raw_id: u32 = match dict_bytes {
+            1u64 => data[cur].to_u32(),
+            2u64 => read_u16_le(data, cur).to_u32(),
+            _ => read_u32_le(data, cur),
+        }
+        cur += dict_bytes
+        if raw_id != 0u32 {
+            dict_id = .Some(raw_id)
+        }
+    }
+
+    let fcs_bytes: u64 = match fcs_flag {
+        0u8 => if single_segment { 1u64 } else { 0u64 },
+        1u8 => 2u64,
+        2u8 => 4u64,
+        _ => 8u64,
+    }
+    let content_size: Option<u64> = .None
+    if fcs_bytes > 0u64 {
+        if n - cur < fcs_bytes {
+            fail .UnexpectedEof
+        }
+        let fcs: u64 = match fcs_bytes {
+            1u64 => data[cur].to_u64(),
+            2u64 => read_u16_le(data, cur).to_u64() + 256u64,
+            4u64 => read_u32_le(data, cur).to_u64(),
+            _ => read_u64_le(data, cur),
+        }
+        cur += fcs_bytes
+        content_size = .Some(fcs)
+    }
+
+    let window_size: u64 = if single_segment {
+        match content_size {
+            .Some(sz) => sz,
+            .None => 0u64,
+        }
+    } else {
+        let exp: u64 = (win_desc >> 3u8).to_u64()
+        let mantissa: u64 = (win_desc & 7u8).to_u64()
+        let window_log: u64 = 10u64 + exp
+        let window_base: u64 = 1u64 << window_log
+        let window_add: u64 = (window_base >> 3u64) * mantissa
+        let ws: u64 = window_base + window_add
+        if ws < MIN_WINDOW_SIZE {
+            fail .WindowTooSmall { window_size: ws }
+        }
+        if ws > SPEC_MAX_WINDOW_SIZE {
+            fail .WindowTooLarge { window_size: ws, limit: SPEC_MAX_WINDOW_SIZE }
+        }
+        ws
+    }
+
+    if window_size > max_window_size {
+        fail .WindowTooLarge { window_size, limit: max_window_size }
+    }
+
+    let hdr: FrameHeader = FrameHeader {
+        window_size,
+        content_size,
+        dict_id,
+        has_checksum,
+        single_segment,
+        header_bytes: cur - pos,
+    }
+    (hdr, cur)
+}
+
+/// Parse a 3-byte RFC 8878 block header at `data[pos..pos + 3]`.
+@inline
+priv fn parse_block_header(data: [u8], pos: u64) -> BlockHeader fails { ZstdError } {
+    if data.len() < pos || data.len() - pos < 3u64 {
+        fail .UnexpectedEof
+    }
+    let raw: u32 = read_u24_le(data, pos)
+    let last_block: bool = (raw & 1u32) != 0u32
+    let btype_num: u32 = (raw >> 1u32) & 3u32
+    let block_type: BlockType = match btype_num {
+        0u32 => .Raw,
+        1u32 => .Rle,
+        2u32 => .Compressed,
+        _ => fail .ReservedBlockType,
+    }
+    let block_size: u32 = raw >> 3u32
+    if block_size > MAX_BLOCK_SIZE {
+        fail .BlockSizeTooLarge { size: block_size, max: MAX_BLOCK_SIZE }
+    }
+    BlockHeader {
+        last_block,
+        block_type,
+        block_size,
+    }
+}
+
+/// Serialize a 3-byte block header into `out`.
+@inline
+priv fn write_block_header(mut out: std.bytes.Bytes, last_block: bool, block_type: BlockType, block_size: u32) {
+    let bt: u32 = match block_type {
+        .Raw => 0u32,
+        .Rle => 1u32,
+        .Compressed => 2u32,
+    }
+    let last: u32 = if last_block { 1u32 } else { 0u32 }
+    let hdr: u32 = (block_size << 3u32) | (bt << 1u32) | last
+    out.push_u24_le(hdr)
+}
+
+/// Encode an RFC 8878 skippable frame (`variant` in `0..16`, magic `0x184D2A50 + variant`).
+pub fn write_skippable_frame(payload: [u8], variant: u8) -> Vec<u8> fails { ZstdError } {
+    if variant >= 16u8 || payload.len() > std.u32.MAX.to_u64() {
+        fail .InvalidOptions
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + payload.len())
+    out.push_u32_le(SKIPPABLE_MAGIC_BASE + variant.to_u32())
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}

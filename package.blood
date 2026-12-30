@@ -1,0 +1,11 @@
+/// `zstd`: pure-Blood RFC 8878 Zstandard decoder and encoder with FSE, Huff0,
+/// XXH64 content checksums, raw and formatted dictionaries, skippable frames,
+/// multi-frame streams, and bounded anti-zip-bomb decoding limits.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "zstd"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

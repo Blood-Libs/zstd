@@ -1,0 +1,680 @@
+/// RFC 8878 Finite State Entropy (FSE / tANS) decoding and encoding tables.
+/// Uses flat `Copy` 4-byte table entries for cache-friendly, allocation-free inner loops.
+namespace zstd
+
+priv const FSE_ACC_LOG_OFFSET: u8 = 5u8
+
+priv const LL_MAX_SYMBOL: u8 = 35u8
+priv const ML_MAX_SYMBOL: u8 = 52u8
+priv const OF_MAX_SYMBOL: u8 = 31u8
+
+priv const LL_MAX_LOG: u8 = 9u8
+priv const ML_MAX_LOG: u8 = 9u8
+priv const OF_MAX_LOG: u8 = 8u8
+
+priv const LL_DEFAULT_LOG: u8 = 6u8
+priv const ML_DEFAULT_LOG: u8 = 6u8
+priv const OF_DEFAULT_LOG: u8 = 5u8
+
+/// RFC 8878 §3.1.1.3.2.2 predefined Literal Length probability distribution (`acc_log = 6`, sum = 64).
+priv const LL_DEFAULT_PROBS: [i32; 36] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+]
+
+/// RFC 8878 §3.1.1.3.2.2 predefined Match Length probability distribution (`acc_log = 6`, sum = 64).
+priv const ML_DEFAULT_PROBS: [i32; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+    -1, -1, -1, -1, -1,
+]
+
+/// RFC 8878 §3.1.1.3.2.2 predefined Offset Code probability distribution (`acc_log = 5`, sum = 32).
+priv const OF_DEFAULT_PROBS: [i32; 29] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+]
+
+/// Compact 4-byte FSE decoding table entry.
+@derive(Copy, Eq, Show)
+pub struct FseEntry {
+    pub baseline: u16,
+    pub num_bits: u8,
+    pub symbol: u8,
+}
+
+/// Decoded FSE state transition table ready for O(1) reverse-bitstream decoding.
+pub struct FseTable {
+    pub decode: Vec<FseEntry>,
+    pub accuracy_log: u8,
+    pub max_symbol: u8,
+}
+
+/// Construct an uninitialized empty FSE table.
+pub fn FseTable.empty(max_symbol: u8) -> FseTable {
+    FseTable {
+        decode: Vec.new<FseEntry>(),
+        accuracy_log: 0u8,
+        max_symbol,
+    }
+}
+
+/// Whether this FSE table has been initialized with a valid distribution.
+@inline
+pub fn FseTable.is_initialized(t: FseTable) -> bool {
+    t.accuracy_log > 0u8 && !t.decode.is_empty()
+}
+
+/// Build an FSE decoding table from normalized symbol probabilities and `acc_log`.
+pub fn build_fse_table(probs: [i32], acc_log: u8, max_symbol: u8) -> FseTable fails { ZstdError } {
+    if acc_log == 0u8 || acc_log > 12u8 {
+        fail .InvalidFseTable
+    }
+    let num_syms: u64 = probs.len()
+    if num_syms == 0u64 || num_syms > max_symbol.to_u64() + 1u64 {
+        fail .InvalidFseTable
+    }
+    let table_size: u64 = 1u64 << acc_log.to_u64()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < num_syms {
+        let p: i32 = probs[i]
+        if p < -1 {
+            fail .InvalidFseTable
+        }
+        if p == -1 {
+            total += 1u64
+        } else if p > 0 {
+            total += p.to_u64()
+        }
+        i += 1u64
+    }
+    if total != table_size {
+        fail .InvalidFseTable
+    }
+
+    let decode: Vec<FseEntry> = Vec.filled<FseEntry>(
+        table_size,
+        FseEntry { baseline: 0u16, num_bits: 0u8, symbol: 0u8 },
+    )
+    let neg_idx: u64 = table_size
+    let sym: u64 = 0u64
+    while sym < num_syms {
+        if probs[sym] == -1 {
+            neg_idx -= 1u64
+            decode[neg_idx] = FseEntry {
+                baseline: 0u16,
+                num_bits: acc_log,
+                symbol: sym.to_u8(),
+            }
+        }
+        sym += 1u64
+    }
+
+    let step: u64 = (table_size >> 1u64) + (table_size >> 3u64) + 3u64
+    let mask: u64 = table_size - 1u64
+    let pos: u64 = 0u64
+    sym = 0u64
+    while sym < num_syms {
+        let p: i32 = probs[sym]
+        if p > 0 {
+            if neg_idx == 0u64 {
+                fail .InvalidFseTable
+            }
+            let c: i32 = 0
+            while c < p {
+                decode[pos] = FseEntry {
+                    baseline: 0u16,
+                    num_bits: 0u8,
+                    symbol: sym.to_u8(),
+                }
+                pos = (pos + step) & mask
+                while pos >= neg_idx {
+                    pos = (pos + step) & mask
+                }
+                c += 1
+            }
+        }
+        sym += 1u64
+    }
+    if pos != 0u64 {
+        fail .InvalidFseTable
+    }
+
+    let sym_next: Vec<u32> = Vec.filled<u32>(num_syms, 0u32)
+    sym = 0u64
+    while sym < num_syms {
+        if probs[sym] > 0 {
+            sym_next[sym] = probs[sym].to_u32()
+        }
+        sym += 1u64
+    }
+
+    let idx: u64 = 0u64
+    while idx < neg_idx {
+        let s: u8 = decode[idx].symbol
+        let su: u64 = s.to_u64()
+        let ns: u32 = sym_next[su]
+        sym_next[su] = ns + 1u32
+        let high_bit: u32 = ilog2_u32(ns)
+        let nb: u8 = acc_log - high_bit.to_u8()
+        let bl: u32 = (ns << nb.to_u32()) - table_size.to_u32()
+        decode[idx] = FseEntry {
+            baseline: bl.to_u16(),
+            num_bits: nb,
+            symbol: s,
+        }
+        idx += 1u64
+    }
+
+    FseTable {
+        decode: move decode,
+        accuracy_log: acc_log,
+        max_symbol,
+    }
+}
+
+/// Read an RFC 8878 §4.1.1 FSE probability table description from `src`, returning `(table, bytes_read)`.
+pub fn read_fse_table(src: [u8], max_symbol: u8, max_log: u8) -> (FseTable, u64) fails { ZstdError } {
+    if src.is_empty() {
+        fail .UnexpectedEof
+    }
+    let br: ForwardBitReader = fbr_new(src)
+    let raw_log: u32 = fbr_read_bits(mut br, src, 4u64)?
+    let acc_log: u8 = FSE_ACC_LOG_OFFSET + raw_log.to_u8()
+    if acc_log > max_log {
+        fail .InvalidFseTable
+    }
+    let prob_sum: u32 = 1u32 << acc_log.to_u32()
+    let prob_counter: u32 = 0u32
+    let max_syms: u64 = max_symbol.to_u64() + 1u64
+    let probs: Vec<i32> = Vec.with_capacity<i32>(64u64)
+
+    while prob_counter < prob_sum {
+        if probs.len() >= max_syms {
+            fail .InvalidFseTable
+        }
+        let max_rem: u32 = prob_sum - prob_counter + 1u32
+        let bits_to_read: u32 = highest_bit_u32(max_rem)
+        let (unchecked, padded) = fbr_read_bits_padded(mut br, src, bits_to_read.to_u64())?
+        let low_threshold: u32 = ((1u32 << bits_to_read) - 1u32) - max_rem
+        let mask: u32 = (1u32 << (bits_to_read - 1u32)) - 1u32
+        let small: u32 = unchecked & mask
+
+        let value: u32 = if small < low_threshold {
+            if padded > 1u64 {
+                fail .UnexpectedEof
+            }
+            if padded == 0u64 {
+                fbr_return_bits(mut br, 1u64)
+            }
+            small
+        } else {
+            if padded > 0u64 {
+                fail .UnexpectedEof
+            }
+            if unchecked > mask {
+                unchecked - low_threshold
+            } else {
+                unchecked
+            }
+        }
+
+        let prob: i32 = value.to_i32() - 1
+        probs.push(prob)
+        if prob > 0 {
+            let add: u32 = prob.to_u32()
+            if add > prob_sum - prob_counter {
+                fail .InvalidFseTable
+            }
+            prob_counter += add
+        } else if prob == -1 {
+            prob_counter += 1u32
+        } else {
+            loop {
+                let skip: u32 = fbr_read_bits(mut br, src, 2u64)?
+                let k: u32 = 0u32
+                while k < skip {
+                    if probs.len() >= max_syms {
+                        fail .InvalidFseTable
+                    }
+                    probs.push(0)
+                    k += 1u32
+                }
+                if skip != 3u32 {
+                    break
+                }
+            }
+        }
+    }
+
+    if prob_counter != prob_sum {
+        fail .InvalidFseTable
+    }
+    let bytes_read: u64 = fbr_bytes_consumed(br)
+    let tbl: FseTable = build_fse_table(probs.view_of(), acc_log, max_symbol)?
+    (move tbl, bytes_read)
+}
+
+/// Build the predefined RFC 8878 Literal Length FSE decoding table.
+pub fn predefined_ll_table() -> FseTable fails { ZstdError } {
+    build_fse_table(LL_DEFAULT_PROBS, LL_DEFAULT_LOG, LL_MAX_SYMBOL)?
+}
+
+/// Build the predefined RFC 8878 Match Length FSE decoding table.
+pub fn predefined_ml_table() -> FseTable fails { ZstdError } {
+    build_fse_table(ML_DEFAULT_PROBS, ML_DEFAULT_LOG, ML_MAX_SYMBOL)?
+}
+
+/// Build the predefined RFC 8878 Offset Code FSE decoding table.
+pub fn predefined_of_table() -> FseTable fails { ZstdError } {
+    build_fse_table(OF_DEFAULT_PROBS, OF_DEFAULT_LOG, OF_MAX_SYMBOL)?
+}
+
+/// Compact FSE encoding transition entry for a single state.
+@derive(Copy, Eq, Show)
+priv struct FseEncState {
+    priv baseline: u16,
+    priv last_index: u16,
+    priv table_idx: u16,
+    priv num_bits: u8,
+}
+
+/// Flat FSE encoding table constructed directly from the matching `FseTable` decoding transitions,
+/// guaranteeing exact encoder/decoder agreement by construction.
+priv struct FseEncTable {
+    priv acc_log: u8,
+    priv table_size: u16,
+    priv probs: Vec<i32>,
+    priv sym_start: [u16; 256],
+    priv sym_count: [u16; 256],
+    priv states: Vec<FseEncState>,
+}
+
+/// Build an FSE encoder table from normalized probabilities and `acc_log`.
+priv fn build_fse_enc_from_probs(probs: [i32], acc_log: u8, max_symbol: u8) -> FseEncTable fails { ZstdError } {
+    let dec: FseTable = build_fse_table(probs, acc_log, max_symbol)?
+    let table_size: u64 = dec.decode.len()
+    let counts: [u16; 256] = [0u16; 256]
+    let i: u64 = 0u64
+    while i < table_size {
+        let s: u64 = dec.decode[i].symbol.to_u64()
+        counts[s] += 1u16
+        i += 1u64
+    }
+    let starts: [u16; 256] = [0u16; 256]
+    let cursors: [u16; 256] = [0u16; 256]
+    let offset: u16 = 0u16
+    let s: u64 = 0u64
+    while s < 256u64 {
+        starts[s] = offset
+        cursors[s] = offset
+        offset += counts[s]
+        s += 1u64
+    }
+
+    let states: Vec<FseEncState> = Vec.filled<FseEncState>(
+        table_size,
+        FseEncState { baseline: 0u16, last_index: 0u16, table_idx: 0u16, num_bits: 0u8 },
+    )
+    i = 0u64
+    while i < table_size {
+        let e: FseEntry = dec.decode[i]
+        let su: u64 = e.symbol.to_u64()
+        let slot: u64 = cursors[su].to_u64()
+        cursors[su] += 1u16
+        let span: u16 = ((1u32 << e.num_bits.to_u32()) - 1u32).to_u16()
+        states[slot] = FseEncState {
+            baseline: e.baseline,
+            last_index: e.baseline + span,
+            table_idx: i.to_u16(),
+            num_bits: e.num_bits,
+        }
+        i += 1u64
+    }
+
+    // Sort each symbol's contiguous range by ascending `baseline` (insertion sort; ranges are tiny).
+    s = 0u64
+    while s < 256u64 {
+        let cnt: u64 = counts[s].to_u64()
+        if cnt > 1u64 {
+            let base: u64 = starts[s].to_u64()
+            let a: u64 = 1u64
+            while a < cnt {
+                let key: FseEncState = states[base + a]
+                let b: u64 = a
+                while b > 0u64 && states[base + b - 1u64].baseline > key.baseline {
+                    states[base + b] = states[base + b - 1u64]
+                    b -= 1u64
+                }
+                states[base + b] = key
+                a += 1u64
+            }
+        }
+        s += 1u64
+    }
+
+    let probs_copy: Vec<i32> = Vec.with_capacity<i32>(probs.len())
+    i = 0u64
+    while i < probs.len() {
+        probs_copy.push(probs[i])
+        i += 1u64
+    }
+
+    FseEncTable {
+        acc_log,
+        table_size: table_size.to_u16(),
+        probs: move probs_copy,
+        sym_start: starts,
+        sym_count: counts,
+        states: move states,
+    }
+}
+
+/// Normalize raw symbol frequencies (`counts` with `>= 2` active symbols) into a valid RFC 8878
+/// FSE encoding table with `5 <= acc_log <= max_log`.
+/// When `avoid_zero_bits` is true, caps every symbol probability to `table_size / 2` so every
+/// transition consumes at least 1 bit (required for FSE-interleaved Huffman weights streams).
+priv fn build_fse_enc_from_counts(
+    counts: [u32],
+    max_log: u8,
+    avoid_zero_bits: bool,
+) -> FseEncTable fails { ZstdError } {
+    let n: u64 = counts.len()
+    let total: u64 = 0u64
+    let active: u64 = 0u64
+    let last_active: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if counts[i] > 0u32 {
+            total += counts[i].to_u64()
+            active += 1u64
+            last_active = i
+        }
+        i += 1u64
+    }
+    if active < 2u64 || total == 0u64 {
+        fail .InvalidFseTable
+    }
+    let sym_len: u64 = last_active + 1u64
+    let min_log: u8 = 5u8
+    while (1u64 << min_log.to_u64()) < active && min_log < max_log {
+        min_log += 1u8
+    }
+    // Choose a compact accuracy log that scales sensibly with sample count.
+    let ideal_log: u8 = if total <= 64u64 {
+        5u8
+    } else if total <= 256u64 {
+        6u8
+    } else if total <= 1024u64 {
+        7u8
+    } else if total <= 4096u64 {
+        8u8
+    } else {
+        9u8
+    }
+    let acc_log: u8 = ideal_log
+    if acc_log < min_log {
+        acc_log = min_log
+    }
+    if acc_log > max_log {
+        acc_log = max_log
+    }
+    let table_size: u64 = 1u64 << acc_log.to_u64()
+    if active > table_size {
+        fail .InvalidFseTable
+    }
+
+    let probs: Vec<i32> = Vec.filled<i32>(sym_len, 0)
+    let sum: u64 = 0u64
+    let max_idx: u64 = 0u64
+    let max_cnt: u32 = 0u32
+    i = 0u64
+    while i < sym_len {
+        let c: u32 = counts[i]
+        if c > 0u32 {
+            if c > max_cnt {
+                max_cnt = c
+                max_idx = i
+            }
+            let scaled: u64 = (c.to_u64() * table_size) / total
+            if scaled == 0u64 {
+                probs[i] = -1
+                sum += 1u64
+            } else {
+                probs[i] = scaled.to_i32()
+                sum += scaled
+            }
+        }
+        i += 1u64
+    }
+
+    // Adjust sum to exactly `table_size`.
+    if sum < table_size {
+        let diff: i32 = (table_size - sum).to_i32()
+        if probs[max_idx] == -1 {
+            probs[max_idx] = 1 + diff
+        } else {
+            probs[max_idx] += diff
+        }
+        sum = table_size
+    }
+    while sum > table_size {
+        // Reduce the largest probability > 1.
+        let best_i: u64 = 0u64
+        let best_p: i32 = 1
+        let k: u64 = 0u64
+        while k < sym_len {
+            if probs[k] > best_p {
+                best_p = probs[k]
+                best_i = k
+            }
+            k += 1u64
+        }
+        let excess: i32 = (sum - table_size).to_i32()
+        let take: i32 = best_p - 1
+        let dec: i32 = if excess < take { excess } else { take }
+        probs[best_i] -= dec
+        sum -= dec.to_u64()
+    }
+
+    if avoid_zero_bits {
+        let cap: i32 = (table_size >> 1u64).to_i32()
+        let k: u64 = 0u64
+        while k < sym_len {
+            if probs[k] > cap {
+                let extra: i32 = probs[k] - cap
+                probs[k] = cap
+                // Donate `extra` to another active symbol without exceeding `cap`.
+                let j: u64 = 0u64
+                while j < sym_len && extra > 0 {
+                    if j != k && counts[j] > 0u32 {
+                        let cur_abs: i32 = if probs[j] == -1 { 1 } else { probs[j] }
+                        if cur_abs < cap {
+                            let room: i32 = cap - cur_abs
+                            let give: i32 = if extra < room { extra } else { room }
+                            probs[j] = cur_abs + give
+                            extra -= give
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+            k += 1u64
+        }
+    }
+
+    build_fse_enc_from_probs(probs.view_of(), acc_log, (sym_len - 1u64).to_u8())?
+}
+
+/// Starting table state index for encoding the final symbol (in forward order) of a stream.
+@inline
+priv fn fse_enc_start_state(t: FseEncTable, sym: u8) -> u16 {
+    let start: u64 = t.sym_start[sym.to_u64()].to_u64()
+    t.states[start].table_idx
+}
+
+/// Find the unique encoding state for `sym` whose target baseline range contains `target_idx`.
+@inline
+priv fn fse_enc_find_state(t: FseEncTable, sym: u8, target_idx: u16) -> FseEncState {
+    let su: u64 = sym.to_u64()
+    let start: u64 = t.sym_start[su].to_u64()
+    let cnt: u64 = t.sym_count[su].to_u64()
+    let est: u64 = (target_idx.to_u64() * cnt) >> t.acc_log.to_u64()
+    let idx: u64 = if est < cnt { start + est } else { start + cnt - 1u64 }
+    while idx > start && t.states[idx].baseline > target_idx {
+        idx -= 1u64
+    }
+    while idx + 1u64 < start + cnt && t.states[idx].last_index < target_idx {
+        idx += 1u64
+    }
+    t.states[idx]
+}
+
+/// Whether this FSE encoding table assigns at least one state to every symbol with `counts[s] > 0`.
+priv fn fse_enc_covers_counts(t: FseEncTable, counts: [u32]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = counts.len()
+    while i < n {
+        if counts[i] > 0u32 && t.sym_count[i] == 0u16 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Estimate total bits required to encode symbol frequencies `counts` using this table.
+priv fn fse_enc_estimate_bits(t: FseEncTable, counts: [u32]) -> u64 {
+    let bits: u64 = t.acc_log.to_u64()
+    let i: u64 = 0u64
+    let n: u64 = counts.len()
+    while i < n {
+        let c: u32 = counts[i]
+        if c > 0u32 {
+            let st_cnt: u64 = t.sym_count[i].to_u64()
+            if st_cnt == 0u64 {
+                return std.u64.MAX
+            }
+            let avg_nb: u64 = t.acc_log.to_u64() - ilog2_u64(st_cnt)
+            bits += c.to_u64() * avg_nb
+        }
+        i += 1u64
+    }
+    bits
+}
+
+/// Serialize this FSE table's RFC 8878 §4.1.1 header into `out`.
+priv fn fse_enc_write_header(t: FseEncTable, mut out: std.bytes.Bytes) {
+    let bw: BitWriter = bw_with_capacity(32u64)
+    bw_write_bits(mut bw, (t.acc_log - FSE_ACC_LOG_OFFSET).to_u64(), 4u8)
+    let prob_sum: u32 = 1u32 << t.acc_log.to_u32()
+    let prob_counter: u32 = 0u32
+    let idx: u64 = 0u64
+    let plen: u64 = t.probs.len()
+
+    while prob_counter < prob_sum && idx < plen {
+        let max_rem: u32 = prob_sum - prob_counter + 1u32
+        let bits_to_write: u32 = highest_bit_u32(max_rem)
+        let low_threshold: u32 = ((1u32 << bits_to_write) - 1u32) - max_rem
+        let mask: u32 = (1u32 << (bits_to_write - 1u32)) - 1u32
+
+        let prob: i32 = t.probs[idx]
+        idx += 1u64
+        let value: u32 = (prob + 1).to_u32()
+        if value < low_threshold {
+            bw_write_bits(mut bw, value.to_u64(), (bits_to_write - 1u32).to_u8())
+        } else if value > mask {
+            bw_write_bits(mut bw, (value + low_threshold).to_u64(), bits_to_write.to_u8())
+        } else {
+            bw_write_bits(mut bw, value.to_u64(), bits_to_write.to_u8())
+        }
+
+        if prob == -1 {
+            prob_counter += 1u32
+        } else if prob > 0 {
+            prob_counter += prob.to_u32()
+        } else {
+            let zeros: u32 = 0u32
+            while idx < plen && t.probs[idx] == 0 {
+                zeros += 1u32
+                idx += 1u64
+                if zeros == 3u32 {
+                    bw_write_bits(mut bw, 3u64, 2u8)
+                    zeros = 0u32
+                }
+            }
+            bw_write_bits(mut bw, zeros.to_u64(), 2u8)
+        }
+    }
+    let hdr: std.bytes.Bytes = bw_into_bytes(move bw)
+    out.push_bytes(hdr.view_of())
+}
+
+/// Encode a byte slice using two interleaved FSE streams (used for RFC 8878 §4.2.1.2 Huffman weights).
+/// Writes the FSE header followed by the reverse bitstream with sentinel bit into `out`.
+priv fn encode_fse_interleaved(t: FseEncTable, data: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = data.len()
+    fse_enc_write_header(t, mut out)
+    let bw: BitWriter = bw_with_capacity(n + 8u64)
+
+    let s1: u16 = 0u16
+    let s2: u16 = 0u16
+    if (n & 1u64) == 0u64 {
+        s2 = fse_enc_start_state(t, data[n - 1u64])
+        s1 = fse_enc_start_state(t, data[n - 2u64])
+        if n > 2u64 {
+            let i: u64 = n - 2u64
+            while i >= 2u64 {
+                i -= 2u64
+                let st2: FseEncState = fse_enc_find_state(t, data[i + 1u64], s2)
+                bw_write_bits(mut bw, (s2 - st2.baseline).to_u64(), st2.num_bits)
+                s2 = st2.table_idx
+
+                let st1: FseEncState = fse_enc_find_state(t, data[i], s1)
+                bw_write_bits(mut bw, (s1 - st1.baseline).to_u64(), st1.num_bits)
+                s1 = st1.table_idx
+            }
+        }
+    } else {
+        s1 = fse_enc_start_state(t, data[n - 1u64])
+        s2 = fse_enc_start_state(t, data[n - 2u64])
+        if n >= 3u64 {
+            let st1_first: FseEncState = fse_enc_find_state(t, data[n - 3u64], s1)
+            bw_write_bits(mut bw, (s1 - st1_first.baseline).to_u64(), st1_first.num_bits)
+            s1 = st1_first.table_idx
+            let i: u64 = n - 3u64
+            while i >= 2u64 {
+                i -= 2u64
+                let st2: FseEncState = fse_enc_find_state(t, data[i + 1u64], s2)
+                bw_write_bits(mut bw, (s2 - st2.baseline).to_u64(), st2.num_bits)
+                s2 = st2.table_idx
+
+                let st1: FseEncState = fse_enc_find_state(t, data[i], s1)
+                bw_write_bits(mut bw, (s1 - st1.baseline).to_u64(), st1.num_bits)
+                s1 = st1.table_idx
+            }
+        }
+    }
+
+    bw_write_bits(mut bw, s2.to_u64(), t.acc_log)
+    bw_write_bits(mut bw, s1.to_u64(), t.acc_log)
+    bw_finish_sentinel(mut bw)
+    let body: std.bytes.Bytes = bw_into_bytes(move bw)
+    out.push_bytes(body.view_of())
+}
+
+/// Build predefined FSE encoder tables for LL, ML, and OF.
+priv fn predefined_ll_enc_table() -> FseEncTable fails { ZstdError } {
+    build_fse_enc_from_probs(LL_DEFAULT_PROBS, LL_DEFAULT_LOG, LL_MAX_SYMBOL)?
+}
+
+priv fn predefined_ml_enc_table() -> FseEncTable fails { ZstdError } {
+    build_fse_enc_from_probs(ML_DEFAULT_PROBS, ML_DEFAULT_LOG, ML_MAX_SYMBOL)?
+}
+
+priv fn predefined_of_enc_table() -> FseEncTable fails { ZstdError } {
+    build_fse_enc_from_probs(OF_DEFAULT_PROBS, OF_DEFAULT_LOG, OF_MAX_SYMBOL)?
+}
