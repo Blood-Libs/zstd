@@ -541,18 +541,45 @@ priv fn huff_enc_write_header(t: HuffEncTable, mut out: std.bytes.Bytes) -> () f
     }
 }
 
-/// Encode a single reverse Huffman literal stream into `out`.
+/// Encode a single reverse Huffman literal stream directly into `out` (zero intermediate buffer).
 priv fn huff_enc_stream(t: HuffEncTable, data: [u8], mut out: std.bytes.Bytes) {
-    let bw: BitWriter = bw_with_capacity(data.len() + 4u64)
+    let acc: u64 = 0u64
+    let bits: u8 = 0u8
     let i: u64 = data.len()
     while i > 0u64 {
         i -= 1u64
         let sym: u64 = data[i].to_u64()
-        bw_write_bits(mut bw, t.codes[sym].to_u64(), t.num_bits[sym])
+        let nb: u8 = t.num_bits[sym]
+        let code: u64 = t.codes[sym].to_u64()
+        if bits + nb < 64u8 {
+            acc = acc | (code << bits.to_u64())
+            bits += nb
+        } else {
+            let free: u8 = 64u8 - bits
+            let merged: u64 = if bits == 0u8 { code } else { acc | (code << bits.to_u64()) }
+            out.push_u64_le(merged)
+            bits = nb - free
+            acc = if free >= 64u8 { 0u64 } else { code >> free.to_u64() }
+        }
     }
-    bw_finish_sentinel(mut bw)
-    let buf: std.bytes.Bytes = bw_into_bytes(move bw)
-    out.push_bytes(buf.view_of())
+    // Emit terminating `1` sentinel bit and align to next byte boundary.
+    if bits + 1u8 < 64u8 {
+        acc = acc | (1u64 << bits.to_u64())
+        bits += 1u8
+    } else {
+        let merged: u64 = if bits == 0u8 { 1u64 } else { acc | (1u64 << bits.to_u64()) }
+        out.push_u64_le(merged)
+        bits = 0u8
+        acc = 0u64
+    }
+    while bits >= 8u8 {
+        out.push_byte((acc & 0xFFu64).to_u8())
+        acc = acc >> 8u64
+        bits -= 8u8
+    }
+    if bits > 0u8 {
+        out.push_byte((acc & 0xFFu64).to_u8())
+    }
 }
 
 /// Encode `data` (`len >= 4`) as 4 concatenated Huffman streams preceded by the 6-byte jump table.
