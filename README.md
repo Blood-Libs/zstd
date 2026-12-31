@@ -1,7 +1,7 @@
 # zstd
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/zstd@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/zstd@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 A complete, high-performance, 100% pure-Blood (`v0.0.26`) **RFC 8878 Zstandard (Zstd) decoder and encoder** with zero external dependencies, inspired by [`KillingSpark/zstd-rs`](https://github.com/KillingSpark/zstd-rs) (`ruzstd`).
@@ -17,7 +17,7 @@ A complete, high-performance, 100% pure-Blood (`v0.0.26`) **RFC 8878 Zstandard (
 Add `zstd` to your Blood package:
 
 ```sh
-blood pkg add github:Blood-Libs/zstd@v0.1.0
+blood pkg add github:Blood-Libs/zstd@v0.2.0
 ```
 
 Or declare it in `package.blood`:
@@ -29,7 +29,7 @@ Package {
     deps: [
         Dep {
             name: "zstd"
-            source: .Git { url: "https://github.com/Blood-Libs/zstd.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/Blood-Libs/zstd.git", tag: "v0.2.0" }
         }
     ]
 }
@@ -127,24 +127,24 @@ let decoded: Vec<u8> = zstd.decompress(combined.view_of())?
 - `blood test --engine vm` — 100% pass across XXH64 official vectors, FSE & 11-bit Huff0 unit tests, 17 official RFC 8878 `decodecorpus` `.zst` fixtures, 3 official window-limit fixtures (`8/128/256 MiB`), real official formatted dictionary + 4 Treeless/Repeat dictionary fixtures, all 40 upstream `ruzstd` fuzzer crash artifacts, multi-block (>300 KiB) & multi-level encoder→decoder roundtrips, and randomized `std.Tape` fuzzing.
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `KillingSpark/zstd-rs` (`ruzstd` 0.9.2) using identical fixtures, identical FNV-1a 64-bit output checksums (`7611538416918244098`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `KillingSpark/zstd-rs` (`ruzstd` 0.9.2) using identical fixtures, identical FNV-1a 64-bit output checksums (`7611538416918244098`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Compress (fast level 1 + XXH64 checksum) and decompress 4 realistic payloads (133 KiB total: JSON API, HTTP logs, HTML5 table, and mixed RLE + periodic overlapping matches + high-entropy tail), verifying byte-for-byte roundtrip equality.
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 0.937 ms/call | 0.902 ms/call | Rust 1.04× faster |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 1952 KiB | 2964 KiB | -34% |
-| **Native ELF binary** (stripped release) | 234.0 KiB | 409.2 KiB | -43% |
-| **Release build time** (cold) | 8.0s | 11.2s | 1.4× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 1.281 ms/call | 1.209 ms/call | Rust 1.06× faster |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 92.1 KiB / **35.1 KiB** | 136.8 KiB / 53.1 KiB | -34% gzip |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 49.5 KiB / **23.2 KiB** | 105.4 KiB / 46.3 KiB | -50% gzip |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (13.01s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 0.318 ms/call | 0.813 ms/call | **Blood 2.56× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2128 KiB | 3208 KiB | -34% |
+| **Native ELF binary** (stripped release) | 241.7 KiB | 409.2 KiB | -41% |
+| **Release build time** (cold) | 2.2s | 11.2s | 5.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.419 ms/call | 1.021 ms/call | **Blood 2.44× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 93.8 KiB / **35.3 KiB** | 136.8 KiB / 53.1 KiB | -34% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 52.4 KiB / **24.7 KiB** | 105.4 KiB / 46.3 KiB | -47% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=27 executed=27 passed=27 failed=0 skipped=0 refused=0` (1.00s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Pure-Blood RFC 8878 Zstandard encoder+decoder (with repeat-offset encoding, Huff0 4-stream, FSE, formatted dictionaries, and anti-zip-bomb limits) reaches a near-tie natively (Rust `ruzstd` **1.04×**, `0.937 ms` vs `0.902 ms`) with **-50% smaller `Oz` gzipped WASM** (`23.2 KiB` vs `46.3 KiB`), **-43% smaller ELF**, and **-34% lower RSS**.
+> **Honest note:** Pure-Blood RFC 8878 Zstandard encoder+decoder (with repeat-offset encoding, Huff0 4-stream, FSE, formatted dictionaries, and anti-zip-bomb limits) reaches **Blood 2.56× faster natively** with **-47% smaller `Oz` gzipped WASM** (`24.7 KiB` vs `46.3 KiB`), **-41% smaller ELF**, and **-34% lower RSS**.
 <!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
