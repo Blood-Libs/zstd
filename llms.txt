@@ -28,3 +28,6 @@
 - `fse.blood` (1231 LOC, 5 pub fn, 2 pub types)
 - `huffman.blood` (1067 LOC, 2 pub fn, 2 pub types)
 - `xxhash.blood` (43 LOC, 2 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
