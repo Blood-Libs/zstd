@@ -1,0 +1,30 @@
+# zstd (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 8878 Zstandard (Zstd) decoder and encoder with Huff0, FSE, XXH64, dictionaries, and anti-zip-bomb limits
+
+- Version: v0.2.0
+- Package name: zstd
+- Install: `blood pkg add github:Blood-Libs/zstd@v0.2.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Compression & Archives
+- Repository: https://github.com/Blood-Libs/zstd
+- Docs: https://blood-libs.github.io/zstd/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.318 ms vs Rust 0.813 ms (2.56x Rust/Blood)
+- WASM32: Blood 0.419 ms vs Rust 1.021 ms
+- Native ELF: Blood 241.7 KiB vs Rust 409.2 KiB (-41%)
+- Peak RSS: Blood 2128 KiB vs Rust 3208 KiB (-34%)
+
+## Modules (9 source files, 7467 LOC, 21 pub fn)
+- `bits.blood` (440 LOC, 0 pub fn, 0 pub types)
+- `decoder.blood` (904 LOC, 6 pub fn, 0 pub types)
+- `dict.blood` (116 LOC, 0 pub fn, 2 pub types)
+- `encoder.blood` (1669 LOC, 3 pub fn, 1 pub types)
+- `error.blood` (59 LOC, 0 pub fn, 1 pub types)
+- `frame.blood` (278 LOC, 3 pub fn, 13 pub types)
+- `fse.blood` (1231 LOC, 5 pub fn, 2 pub types)
+- `huffman.blood` (1067 LOC, 2 pub fn, 2 pub types)
+- `xxhash.blood` (43 LOC, 2 pub fn, 1 pub types)
