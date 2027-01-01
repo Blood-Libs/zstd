@@ -1,8 +1,18 @@
 # zstd
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/zstd@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/zstd/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/zstd/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/zstd@v0.2.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/zstd/](https://blood-libs.github.io/zstd/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Compression & Integrity
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.318 ms | 0.813 ms | **Blood 2.56× faster** |
+| WASM32 `Oz` gz | 24.7 KiB | 46.3 KiB | -47% |
+| Native ELF / RSS | 241.7 KiB / 2128 KiB | 409.2 KiB / 3208 KiB | -41% ELF |
+| LLVM Tests | 27/27 passed (1.00s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 A complete, high-performance, 100% pure-Blood (`v0.0.26`) **RFC 8878 Zstandard (Zstd) decoder and encoder** with zero external dependencies, inspired by [`KillingSpark/zstd-rs`](https://github.com/KillingSpark/zstd-rs) (`ruzstd`).
 
@@ -129,7 +139,7 @@ let decoded: Vec<u8> = zstd.decompress(combined.view_of())?
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `KillingSpark/zstd-rs` (`ruzstd` 0.9.2) using identical fixtures, identical FNV-1a 64-bit output checksums (`7611538416918244098`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `KillingSpark/zstd-rs` (`ruzstd` 0.9.2) using identical fixtures, identical FNV-1a 64-bit output checksums (`7611538416918244098`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Compress (fast level 1 + XXH64 checksum) and decompress 4 realistic payloads (133 KiB total: JSON API, HTTP logs, HTML5 table, and mixed RLE + periodic overlapping matches + high-entropy tail), verifying byte-for-byte roundtrip equality.
 
